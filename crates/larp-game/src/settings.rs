@@ -43,6 +43,8 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    HudPlacement,
+    HudScale,
     /// The window as a borderless one over its monitor (`larp_gpu::host::ask_borderless`):
     /// 0 off, 1 on.
     Borderless,
@@ -79,6 +81,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HudPlacement => Some("centered"),
+            Target::HudScale => Some("100%"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
@@ -102,6 +106,8 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -250,6 +256,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -318,6 +325,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Experimental radar placement on native ultrawide output.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Experimental radar size, anchored at the bottom left.",
+        target: Target::HudScale,
+        choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
     },
     Setting {
         key: "exposure",
