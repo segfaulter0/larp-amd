@@ -31,16 +31,15 @@ Runs `GE-Proton` (`winewayland.drv`, `PROTON_ENABLE_WAYLAND=1`, `ntsync`) direct
 ```bash
 PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-7-x86_64" \
 LARP_D3DCOMPILER_DLL="/path/to/d3dcompiler_47.dll" \
-LARP_CARD_BUDGET=12500 LARP_STREAM_BUDGET=4200 \
-LARP_MEMORY_ORPHANS=1 LARP_PIPELINE_HOLD=drawn \
+LARP_CARD_BUDGET=13000 LARP_KEPT_MIPS_MB=512 \
+LARP_PIPELINE_HOLD=drawn \
 ./linux/play-wayland.sh /path/to/game_scarlett_master.exe
 ```
 
 ## 3. Recommended `larp-amd 4.5.1` Linux / AMD RADV settings
 - **Alias-pool VRAM sharing (`LARP_ALIAS_SHARE=1`):** Enabled by default on AMD RADV in both `linux/run.sh` and `linux/play-wayland.sh` (override with `LARP_ALIAS_SHARE=0`). Shares alias-pool host copies as the title aliases pages, saving ~1–1.5 GiB permanent VRAM at ultrawide / 4K.
-- **16 GiB VRAM headroom for long ultrawide / 4K sessions (`LARP_CARD_BUDGET=12500`, `LARP_STREAM_BUDGET=4200`):** On Series X at `3440×1440` or 4K, default streaming can gradually hit the 16 GiB VRAM wall and spill into GTT over PCIe, causing eviction stutters and bandwidth drops. Setting `LARP_CARD_BUDGET=12500` and `LARP_STREAM_BUDGET=4200` keeps VRAM comfortably below the ceiling across long sessions while staying above Series S's `3977 MB` budget.
-- **Kept texture mip cap (`LARP_KEPT_MIPS_MB`):** Optional MiB cap on the kept mip-level store (e.g. `LARP_KEPT_MIPS_MB=512` on 8–12 GiB GPUs or long sessions) so retained mips do not climb to the budget ceiling.
-- **Idle buffer orphan cleanup (`LARP_MEMORY_ORPHANS=1`):** Releases host copies of freed buffers still referenced only by the memory-reading shader address table once idle for 8 frames, preventing gradual host/VRAM growth over long runs.
+- **16 GiB VRAM headroom for long ultrawide / 4K sessions (`LARP_CARD_BUDGET=13000`, `LARP_KEPT_MIPS_MB=512`, `LARP_STREAM_BUDGET=default`):** Prefer host-side VRAM caps (`LARP_ALIAS_SHARE=1`, `--card-budget 13000`, `LARP_KEPT_MIPS_MB=512`) over lowering `--stream-budget` on 16 GiB cards. Lowering `--stream-budget` shrinks all 10 of the title's internal streaming category budgets and triggers aggressive title-side streaming evictions (which can cause `0xc0000005` crashes in the game's streaming worker). Reserve `--stream-budget` for 8–12 GiB GPUs.
+- **Idle buffer orphan cleanup (`LARP_MEMORY_ORPHANS=0`):** Experimental (#468); leave off by default unless specifically testing host memory growth.
 - **Fast startup pipeline hold (`LARP_PIPELINE_HOLD=drawn`):** Holds the menu only for pipelines actually drawn/dispatched in prior sessions (`drawn-pipelines.txt` / `dispatched-pipelines.txt`) and compiles the rest on lower-priority background workers once in-game.
 - **FSR Frame Generation proxy (`LARP_FSR_FG_PROXY=1`):** Wraps the swap chain with AMD's FSR Frame Generation proxy swap chain so AMD's runtime generates and paces interpolated frames directly.
 - **Sparse/tiled buffers:** D3D12 Tier 4 reserved (sparse) buffers stay enabled on AMD RADV under Wine/Proton.
