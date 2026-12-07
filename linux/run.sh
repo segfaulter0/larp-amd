@@ -244,6 +244,8 @@ case "$GPU_VENDOR" in
     export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
     export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
     export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
+    export LARP_LOOP_EXIT="${LARP_LOOP_EXIT:-1}"
+    export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
     if [[ -z "${LARP_FSR_PATH:-}" && -d "$(dirname "$LARP_EXE")/fsr" ]]; then
       export LARP_FSR_PATH
       LARP_FSR_PATH="$(larp_to_wine_path "$(dirname "$LARP_EXE")/fsr")"

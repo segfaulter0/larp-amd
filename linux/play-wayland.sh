@@ -163,6 +163,8 @@ if [[ "$GPU_VENDOR" == "amd" ]]; then
   export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
   export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
   export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
+  export LARP_LOOP_EXIT="${LARP_LOOP_EXIT:-1}"
+  export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
 fi
 
 export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
