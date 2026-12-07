@@ -17,12 +17,13 @@
 //! waits for the hook's prologue to match that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mnk;
-
+use crate::modules::gameinput::{mnk, mouse};
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
@@ -67,6 +68,98 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
+
+/// Radians per mouse count at `sensitivity = 1.0` for `LARP_MOUSE_CAMERA=direct`.
+const DEFAULT_CAMERA_SENS: f32 = 0.0015;
+const LIVE_US: u64 = 100_000;
+const BLEND_US: u64 = 1_500;
+const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static CAM_DX: AtomicI32 = AtomicI32::new(0);
+static CAM_DY: AtomicI32 = AtomicI32::new(0);
+static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// `LARP_MOUSE_CAMERA=direct`, with built-in mouse and keyboard on.
+static DIRECT_WANTED: LazyLock<bool> = LazyLock::new(|| {
+    mouse::mnk_enabled()
+        && std::env::var("LARP_MOUSE_CAMERA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
+});
+static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_MOUSE_CAMERA_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
+        .unwrap_or(DEFAULT_CAMERA_SENS)
+});
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
+
+/// Whether the built-in direct 1:1 mouse camera hook is active (`LARP_MOUSE_CAMERA=direct`).
+pub fn active() -> bool {
+    BASE.load(Ordering::Acquire) != 0 && *DIRECT_WANTED && !mnk::enabled()
+}
+
+/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+pub fn refresh_radial_wheel_cache() -> bool {
+    let open = is_radial_wheel_active();
+    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    open
+}
+
+fn cached_radial_wheel_active() -> bool {
+    let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        is_radial_wheel_active()
+    }
+}
+
+/// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
+pub fn add_motion(dx: i32, dy: i32) {
+    if active() {
+        CAM_DX.fetch_add(dx, Ordering::Relaxed);
+        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go).
+pub fn clear_motion() {
+    CAM_DX.store(0, Ordering::Relaxed);
+    CAM_DY.store(0, Ordering::Relaxed);
+}
+
+/// Whether the built-in mouse turns the camera directly right now.
+pub fn camera_live() -> bool {
+    if !active() || mouse::right_stick_mouse_active() {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+}
+
+fn take_motion(block: usize) -> (i32, i32) {
+    let now = now_us();
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_dx, last_dy) = *latch;
+    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+        return (last_dx, last_dy);
+    }
+    let dx = CAM_DX.swap(0, Ordering::AcqRel);
+    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    *latch = (block, now, dx, dy);
+    (dx, dy)
+}
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -127,18 +220,32 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+    let (dx, dy, sens, invert_y) = if mnk::native_mouse_enabled() {
+        if is_radial_wheel_active() {
+            return;
+        }
+        let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+        (dx, dy, mnk::mouse_sensitivity(), mnk::mouse_invert_y())
+    } else if active() {
+        if !mouse::mouse_captured() {
+            clear_motion();
+            LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            return;
+        }
+        if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+            clear_motion();
+            return;
+        }
+        let (dx, dy) = take_motion(block as usize);
+        (dx, dy, *CAMERA_SENS * mouse::look_sensitivity(), mouse::look_invert_y())
+    } else {
         return;
-    }
-    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+    };
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = mnk::mouse_sensitivity();
-        let invert_y = mnk::mouse_invert_y();
-        // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
             let zoom_x = (block as *const u8)
@@ -553,8 +660,8 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
-    if !mnk::native_mouse_allowed() {
-        tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
+    if !mnk::native_mouse_allowed() && !*DIRECT_WANTED {
+        tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0 and LARP_MOUSE_CAMERA!=direct)");
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -570,9 +677,9 @@ pub unsafe fn install(base: usize) {
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            sens = mnk::mouse_sensitivity(),
-            invert_y = mnk::mouse_invert_y(),
-            "mouse and keyboard: native mouse camera hook installed (let go on menus; F6 toggles; [ and ] sensitivity)"
+            direct = *DIRECT_WANTED,
+            radians_per_count = *CAMERA_SENS,
+            "mouse and keyboard: native mouse camera hook installed"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
