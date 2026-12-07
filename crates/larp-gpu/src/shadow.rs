@@ -454,15 +454,34 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    if ranges.len() == 2 {
+        if ranges[0] > ranges[1] {
+            ranges.swap(0, 1);
+        }
+        if ranges[1].0 <= ranges[0].1 {
+            ranges[0].1 = ranges[0].1.max(ranges[1].1);
+            ranges.pop();
+        }
+        return ranges;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut w = 0usize;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[w].1 {
+            if to > ranges[w].1 {
+                ranges[w].1 = to;
+            }
+        } else {
+            w += 1;
+            ranges[w] = (from, to);
         }
     }
-    out
+    ranges.truncate(w + 1);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -3396,7 +3415,6 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
 struct Kept {
-    opened: u64,
     from: u64,
     until: u64,
     end: u64,
@@ -3436,11 +3454,18 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 8;
+#[cfg(not(feature = "diagnostics"))]
+const KEPT_PIECES_MAX: usize = 16;
 
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    /// The thread's kept answers (`(opened, entries, next)`).
+    static KEPT_ANSWERS: std::cell::RefCell<(u64, Vec<Kept>, usize)> =
+        const { std::cell::RefCell::new((u64::MAX, Vec::new(), 0)) };
+    /// The thread's kept piece-buffer answers (`(stage::seq, (start, end, copy))`).
+    #[cfg(not(feature = "diagnostics"))]
+    static KEPT_PIECES: std::cell::RefCell<(u64, Vec<(u64, u64, std::rc::Rc<Arc<Shadow>>)>)> =
+        const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -3472,19 +3497,33 @@ pub(crate) fn kept_report(frames: f64) {
 /// end)`, if one does.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
+    KEPT_ANSWERS.with_borrow_mut(|(cached, kept, next)| {
+        if *cached != opened {
+            kept.clear();
+            *cached = opened;
+            *next = 0;
+            return None;
+        }
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .find(|k| {
+                k.from <= address
+                    && address < k.until
+                    && end <= k.end
+                    && k.copy.uploaded.as_ref().is_none_or(|o| o.in_class())
+            })
             .map(|k| f(&k.copy))
     })
 }
 
-/// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
-fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
+/// The calling thread keeps `answer` for table count `opened`, dropping stale
+/// entries if the table changed; with no slot free, overwrites the oldest.
+fn keep(opened: u64, answer: Kept) {
+    KEPT_ANSWERS.with_borrow_mut(|(cached, kept, next)| {
+        if *cached != opened {
+            kept.clear();
+            *cached = opened;
+            *next = 0;
+        }
         if kept.len() < KEPT {
             kept.push(answer);
         } else {
@@ -3493,6 +3532,53 @@ fn keep(answer: Kept) {
             *next = (*next + 1) % KEPT;
         }
     });
+}
+
+#[cfg(feature = "diagnostics")]
+#[track_caller]
+fn found_piece(address: u64) -> Option<Found> {
+    crate::pieces::answer(address).map(Found::Shared)
+}
+
+/// Piece-buffer lookup cached per thread against `descriptor::stage::seq()`:
+/// every write to `pieces::SHADOWS` increments `stage::seq()` under its write
+/// lock, so reading `seq` before `pieces::answer` cannot cache a stale slot
+/// and avoids global `RwLock` + shared `Arc` refcount contention across all
+/// recording threads.
+#[cfg(not(feature = "diagnostics"))]
+fn found_piece(address: u64) -> Option<Found> {
+    let seq = crate::descriptor::stage::seq();
+    if let Some(copy) = KEPT_PIECES.with_borrow_mut(|(cached, kept)| {
+        if *cached != seq {
+            kept.clear();
+            *cached = seq;
+            return None;
+        }
+        kept.iter()
+            .find(|k| k.0 <= address && address < k.1)
+            .map(|k| std::rc::Rc::clone(&k.2))
+    }) {
+        return Some(Found::Kept(copy));
+    }
+    let shadow = crate::pieces::answer(address)?;
+    let start = shadow.start;
+    let end = start.saturating_add(shadow.len);
+    let rc = std::rc::Rc::new(shadow);
+    if start <= address && address < end {
+        KEPT_PIECES.with_borrow_mut(|(cached, kept)| {
+            if *cached != seq {
+                kept.clear();
+                *cached = seq;
+            }
+            if !kept.iter().any(|k| k.0 == start) {
+                if kept.len() >= KEPT_PIECES_MAX {
+                    kept.remove(0);
+                }
+                kept.push((start, end, std::rc::Rc::clone(&rc)));
+            }
+        });
+    }
+    Some(Found::Kept(rc))
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -3993,7 +4079,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+        return found_piece(address);
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -4001,22 +4087,17 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
+    // A registered buffer asked about by the thread before, the table as it
+    // was then: the same copy, with no lock taken and no shared `Arc` churn.
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
         #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        if copy.fed {
+            KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        note_small(&copy);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4417,7 +4498,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64) -> Option<Found> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -4429,34 +4510,28 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return missed(map, address, end, len).map(Found::Shared);
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
-                match &entry.object {
+                let usable = match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => true,
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
-                        note_small(shadow);
-                        return Some(shadow.clone());
+                    Some(_) if shadow.uploaded.is_some() => false,
+                    _ => true,
+                };
+                if usable {
+                    #[cfg(feature = "diagnostics")]
+                    if entry.object.is_none() && shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                     }
+                    let opened = OPENED.load(Ordering::Acquire);
+                    let rc = std::rc::Rc::new(shadow.clone());
+                    keep(opened, Kept { from, until, end: entry.end, copy: std::rc::Rc::clone(&rc) });
+                    note_small(&rc);
+                    return Some(Found::Kept(rc));
                 }
             }
             let bytes = entry.end - key.0;
@@ -4518,7 +4593,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 drop(map);
                 lost(copy);
                 note_small(&shadow);
-                return Some(shadow);
+                return Some(Found::Shared(shadow));
             }
             // A taken buffer whose title memory holds bytes the CPU wrote
             // (read here: a close may have said so since the plan) and a
@@ -4570,7 +4645,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
-            return Some(copy);
+            return Some(Found::Shared(copy));
         }
     }
 }

@@ -279,8 +279,8 @@ impl Spans {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
+fn copy_runs(copies: &[CopyRef<'_>], sort_within_run: bool) -> Vec<Vec<usize>> {
+    copy_runs_impl(copies.len(), sort_within_run, |i| {
         let c = &copies[i];
         (c.to.as_raw() as usize, c.at, c.len)
     })
@@ -292,7 +292,12 @@ struct GenSpans {
     spans: Spans,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+    copy_runs_impl(n, false, get)
+}
+
+fn copy_runs_impl(n: usize, sort_within_run: bool, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -307,6 +312,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             FastMap<usize, GenSpans>,
             Vec<u64>,
             u32,
+            Vec<(u64, u64, u32)>,
+            Vec<u32>,
         )> = std::cell::RefCell::new((
             Vec::new(),
             Vec::new(),
@@ -314,25 +321,39 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             FastMap::default(),
             Vec::new(),
             0,
+            Vec::new(),
+            Vec::new(),
         ));
     }
     COPY_RUNS_SCRATCH.with(|cell| {
-        let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
+        let (items, state, cluster_spans, run_map, scratch, gen_ctr, cluster_tmp, run_of) = &mut *cell.borrow_mut();
         items.clear();
         if items.capacity() < n {
             items.reserve(n - items.capacity());
         }
         let mut any_zero = false;
+        let mut same_to = true;
+        let mut first_to = 0usize;
         for i in 0..n {
             let (to, at, len) = get(i);
+            if i == 0 {
+                first_to = to;
+            } else if to != first_to {
+                same_to = false;
+            }
             if len == 0 {
                 any_zero = true;
             }
             items.push((to, at, at.saturating_add(len), i as u32));
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
-        // buffer are contiguous connected components.
-        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        // buffer are contiguous connected components, and within each disjoint
+        // run coalesceable copies are already adjacent.
+        if same_to {
+            items.sort_unstable_by_key(|&(_, at, _, _)| at);
+        } else {
+            items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        }
 
         // 0 = dropped (covered by later copies), 1 = kept & disjoint, 2 = kept & clustered.
         state.clear();
@@ -376,12 +397,14 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     any_clustered = true;
                 }
             } else {
-                let cluster = &mut items[start..end];
-                cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                // Sort a side copy by descending index so `items` keeps its `(to, at)` order.
+                cluster_tmp.clear();
+                cluster_tmp.extend(items[start..end].iter().map(|&(_, at, end_at, idx)| (at, end_at, idx)));
+                cluster_tmp.sort_unstable_by(|a, b| b.2.cmp(&a.2));
                 cluster_spans.0.clear();
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
-                for &(_, at, end_at, idx) in cluster.iter() {
+                for &(at, end_at, idx) in cluster_tmp.iter() {
                     if !cluster_spans.covers(at, end_at) {
                         cluster_spans.add(at, end_at, scratch);
                         survivors += 1;
@@ -392,7 +415,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     }
                 }
                 if survivors >= 2 {
-                    for &(_, _, _, idx) in cluster.iter() {
+                    for &(_, _, idx) in cluster_tmp.iter() {
                         if state[idx as usize] != 0 {
                             state[idx as usize] = 2;
                         }
@@ -411,9 +434,17 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
         if !any_clustered {
             let mut only = Vec::with_capacity(kept_count);
-            for (i, &st) in state.iter().enumerate() {
-                if st != 0 {
-                    only.push(i);
+            if sort_within_run {
+                for &(_, _, _, idx) in items.iter() {
+                    if state[idx as usize] != 0 {
+                        only.push(idx as usize);
+                    }
+                }
+            } else {
+                for (i, &st) in state.iter().enumerate() {
+                    if st != 0 {
+                        only.push(i);
+                    }
                 }
             }
             return vec![only];
@@ -428,6 +459,10 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
         let mut cur_gen = *gen_ctr;
         let mut runs: Vec<Vec<usize>> = Vec::new();
+        if sort_within_run {
+            run_of.clear();
+            run_of.resize(n, 0);
+        }
         for i in 0..n {
             let st = state[i];
             if st == 0 {
@@ -437,7 +472,11 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 if runs.is_empty() {
                     runs.push(Vec::new());
                 }
-                runs.last_mut().unwrap().push(i);
+                if sort_within_run {
+                    run_of[i] = (runs.len() - 1) as u32;
+                } else {
+                    runs.last_mut().unwrap().push(i);
+                }
                 continue;
             }
             let (to, at, len) = get(i);
@@ -461,7 +500,18 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 entry.gen_id = cur_gen;
             }
             entry.spans.add(at, end_at, scratch);
-            runs.last_mut().unwrap().push(i);
+            if sort_within_run {
+                run_of[i] = (runs.len() - 1) as u32;
+            } else {
+                runs.last_mut().unwrap().push(i);
+            }
+        }
+        if sort_within_run {
+            for &(_, _, _, idx) in items.iter() {
+                if state[idx as usize] != 0 {
+                    runs[run_of[idx as usize] as usize].push(idx as usize);
+                }
+            }
         }
         if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
             run_map.clear();
@@ -3542,7 +3592,7 @@ enum Step {
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
-    Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    Refresh(u32, usize, usize, Ask),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -3550,14 +3600,14 @@ enum Step {
     /// Work that writes host memory only, reading title memory `(address, bytes)`.
     HostRead(usize, usize, Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    GpuWrite(u32, usize, usize),
     /// Brings exactly a range (address, bytes) of a buffer's host copy up
     /// to date, copied whole from title memory with nothing asked of the
     /// guards: a root view read by the engine's size (`crate::rootsize`).
     /// The checks of submissions sent ahead ([`late`]) take it as a read of
     /// title memory, as they take a `Refresh`; it is never done on the card
     /// behind the flights ([`plan_card_order`]).
-    Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    Exact(u32, usize, usize, Ask),
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -3567,6 +3617,11 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Distinct host copies referenced by `Step::Refresh`/`Exact`/`GpuWrite`,
+    /// each held once per list instead of cloned/dropped per step.
+    step_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    step_shadow_ids: FastMap<usize, u32>,
+    last_step_shadow: (usize, u32),
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3636,6 +3691,24 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Returns the deduplicated index of `shadow` in `step_shadows`.
+    fn step_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> u32 {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_step_shadow.0 == key {
+            return self.last_step_shadow.1;
+        }
+        let idx = match self.step_shadow_ids.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let idx = self.step_shadows.len() as u32;
+                self.step_shadows.push(shadow.clone());
+                *v.insert(idx)
+            }
+        };
+        self.last_step_shadow = (key, idx);
+        idx
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3653,6 +3726,9 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            step_shadows,
+            step_shadow_ids,
+            last_step_shadow,
             uploads,
             upload_bytes,
             kept,
@@ -3677,11 +3753,18 @@ impl Deferred {
             fed_reads,
             ends_at_write,
         } = self;
-        ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        if !uploads.is_empty() {
+            ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+        }
+        if *upload_bytes != 0 {
+            ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+            *upload_bytes = 0;
+        }
         copies.reuse();
+        step_shadows.reuse();
+        step_shadow_ids.reuse();
+        *last_step_shadow = (0, 0);
         uploads.reuse();
-        *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
@@ -3746,7 +3829,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
             *self = Self::default();
-        } else {
+        } else if !self.is_empty() {
             self.clear();
         }
     }
@@ -3756,7 +3839,7 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
             *self = Self::default();
-        } else {
+        } else if !self.is_empty() {
             self.clear();
         }
     }
@@ -3764,8 +3847,12 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        if !self.uploads.is_empty() {
+            ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        }
+        if self.upload_bytes != 0 {
+            ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -4310,24 +4397,48 @@ impl Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
-            to.entry(shadow).or_default().push((from, end));
+            let v = to.entry(shadow).or_default();
+            if let Some(last) = v.last_mut()
+                && from <= last.1
+                && end >= last.0
+            {
+                if from < last.0 {
+                    last.0 = from;
+                }
+                if end > last.1 {
+                    last.1 = end;
+                }
+            } else {
+                v.push((from, end));
+            }
         };
         for list in runs {
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            {
+                let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
+                if t.textures.is_empty() && !named.is_empty() {
+                    t.textures.reserve(named.len());
+                }
+                for (&key, n) in named.iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
             {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
-                        Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                        &Step::Refresh(shadow, address, len, _) | &Step::Exact(shadow, address, len, _) => {
+                            let ptr = Arc::as_ptr(&deferred.step_shadows[shadow as usize]) as usize;
+                            add(&mut t.reads, ptr, address, address + len);
                         }
-                        Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                        &Step::GpuWrite(shadow, address, len) => {
+                            let ptr = Arc::as_ptr(&deferred.step_shadows[shadow as usize]) as usize;
+                            add(&mut t.writes, ptr, address, address + len);
                         }
                         _ => {}
                     }
+                }
+                if t.held.is_empty() && !deferred.copies_held.is_empty() {
+                    t.held.reserve(deferred.copies_held.len());
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
@@ -4690,8 +4801,11 @@ impl ReadSettle {
         };
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
-            for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+            let deferred = list.deferred();
+            for step in &deferred.copies {
+                if before.is_none()
+                    && blocked_by_steps(&written, &by_copy, &deferred.step_shadows, std::iter::once(step)).is_some()
+                {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -5014,16 +5128,23 @@ fn plan_card_order(runs: &[&HostList]) {
     }
     let mut items: Vec<Item> = Vec::new();
     for (i, list) in runs.iter().enumerate() {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             let at = step as *const Step as usize;
             let item = |kind, from, len, src, shadow| Item { list: i, at, kind, from, to: from + len, src, shadow };
             items.push(match step {
                 &Step::Copy(dst, src, len, _) => item(0, dst, len, src, None),
                 &Step::Fill(dst, src, len, _) => item(1, src, len, dst, None),
-                Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Some(shadow.clone())),
-                Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Some(shadow.clone())),
+                &Step::Refresh(shadow, address, len, _) => {
+                    item(2, address, len, 0, Some(deferred.step_shadows[shadow as usize].clone()))
+                }
+                &Step::Exact(shadow, address, len, _) => {
+                    item(3, address, len, 0, Some(deferred.step_shadows[shadow as usize].clone()))
+                }
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, None),
-                Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
+                &Step::GpuWrite(shadow, address, len) => {
+                    item(4, address, len, 0, Some(deferred.step_shadows[shadow as usize].clone()))
+                }
                 Step::Run(_) => item(5, 0, 0, 0, None),
                 Step::Host(_) => continue,
             });
@@ -5380,15 +5501,23 @@ fn touches_other(
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    if ranges.len() <= 1 {
+        return;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut w = 0usize;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[w].1 {
+            if to > ranges[w].1 {
+                ranges[w].1 = to;
+            }
+        } else {
+            w += 1;
+            ranges[w] = (from, to);
         }
     }
-    *ranges = out;
+    ranges.truncate(w + 1);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -5397,15 +5526,23 @@ fn join_copy_ranges(
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    if ranges.len() <= 1 {
+        return;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut w = 0usize;
+    for i in 1..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if owner == ranges[w].0 && from <= ranges[w].2 {
+            if to > ranges[w].2 {
+                ranges[w].2 = to;
+            }
+        } else {
+            w += 1;
+            ranges[w] = (owner, from, to);
         }
     }
-    *ranges = out;
+    ranges.truncate(w + 1);
 }
 
 /// Whether anything is in the air.
@@ -5443,6 +5580,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
+    shadows: &[std::sync::Arc<crate::shadow::Shadow>],
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
@@ -5472,20 +5610,20 @@ fn blocked_by_steps<'a>(
                     read_stat = Some(Some(16));
                 }
             }
-            Step::Refresh(shadow, address, len, _) => {
+            &Step::Refresh(shadow, address, len, _) => {
                 if read_stat.is_none() && !planned(step) {
-                    let (from, to) = (*address, *address + *len);
-                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let (from, to) = (address, address + len);
+                    let copy = std::sync::Arc::as_ptr(&shadows[shadow as usize]) as usize;
                     if touches_other(written, by_copy, copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
             }
             // A refresh of exactly a range reads title memory as a refresh does.
-            Step::Exact(shadow, address, len, _) => {
+            &Step::Exact(shadow, address, len, _) => {
                 if read_stat.is_none() {
-                    let (from, to) = (*address, *address + *len);
-                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let (from, to) = (address, address + len);
+                    let copy = std::sync::Arc::as_ptr(&shadows[shadow as usize]) as usize;
                     if touches_other(written, by_copy, copy, from, to) {
                         read_stat = Some(Some(17));
                     }
@@ -5513,7 +5651,7 @@ fn blocked_by(
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.step_shadows, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -5544,21 +5682,22 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             // A range brought up to date exactly by the engine's size
             // (`Step::Exact`) leaves what shaders may be writing alone just
             // as a plain refresh does.
             let refreshed = match step {
-                Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
-                Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
+                &Step::Refresh(shadow, address, len, _) => Some((&deferred.step_shadows[shadow as usize], address, len)),
+                &Step::Exact(shadow, address, len, _) => Some((&deferred.step_shadows[shadow as usize], address, len)),
                 _ => None,
             };
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
                 match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                    Some(s) => (s.1, s.2) = (s.1.min(address), s.2.max(address + len)),
+                    None => spans.push((shadow.clone(), address, address + len)),
                 }
             }
         }
@@ -6203,9 +6342,12 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         }
     };
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+        {
+            let deferred = list.deferred();
+            for step in &deferred.copies {
+                if let &Step::GpuWrite(shadow, address, len) = step {
+                    add(&deferred.step_shadows[shadow as usize], address, len);
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
@@ -6929,20 +7071,16 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let mut runs = copy_runs(copies);
+        let runs = copy_runs(copies, opt);
         if runs.is_empty() {
             return;
         }
         let emit_run = |list: &ID3D12GraphicsCommandList,
-                        run: &mut [usize],
+                        run: &[usize],
                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
             if opt {
-                if run.len() > 2 {
-                    run.sort_unstable_by_key(|&i| {
-                        let c = &copies[i];
-                        (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                    });
-                }
+                // `copy_runs(..., true)` already emits each disjoint run in `(to, at)` order,
+                // so every coalesceable pair is adjacent without a second indirect sort.
                 let mut i = 0;
                 while i < run.len() {
                     let first = &copies[run[i]];
@@ -7000,7 +7138,7 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for (r_idx, run) in runs.iter_mut().enumerate() {
+                        for (r_idx, run) in runs.iter().enumerate() {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
@@ -7027,7 +7165,7 @@ impl Host {
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
-        for run in &mut runs {
+        for run in &runs {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -7701,22 +7839,25 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
         for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
-                {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
+            {
+                let deferred = list.deferred();
+                for step in &deferred.copies {
+                    if let &Step::GpuWrite(shadow, address, len) = step {
+                        let shadow = &deferred.step_shadows[shadow as usize];
+                        if shadow.carded() {
+                            let range = (address, address + len);
+                            match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                                Some((_, ranges)) => {
+                                    if !ranges.contains(&range) {
+                                        ranges.push(range);
+                                    }
+                                }
+                                None => declared.push((shadow.clone(), vec![range])),
                             }
                         }
-                        None => declared.push((shadow.clone(), vec![range])),
                     }
                 }
             }
-            // What the list's card copies write ([`copy_late`]).
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 if !shadow.carded() {
                     continue;
@@ -9482,14 +9623,16 @@ impl Host {
                 spans.reuse();
                 ranges.reuse();
                 for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                    let deferred = list.deferred();
+                    for step in &deferred.copies {
+                        if let &Step::Refresh(shadow, address, len, _) = step {
+                            let shadow = &deferred.step_shadows[shadow as usize];
+                            if !shadow.unwatched() {
+                                let span = spans
+                                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                    .or_insert((address, address + len));
+                                *span = (span.0.min(address), span.1.max(address + len));
+                            }
                         }
                     }
                 }
@@ -10420,21 +10563,25 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
+            let had_held = !deferred.copies_held.is_empty();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            if had_held {
+                for held in &self.held_lately {
+                    held.store(0, Ordering::Relaxed);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_away.store(false, Ordering::Relaxed);
+        if self.has_away.swap(false, Ordering::Relaxed) {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11110,9 +11257,8 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
+            let idx = deferred.step_shadow(shadow);
+            deferred.copies.push(Step::Refresh(idx, address, len, ask));
         }
     }
 
@@ -11131,7 +11277,8 @@ impl HostList {
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
-            deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            let idx = deferred.step_shadow(shadow);
+            deferred.copies.push(Step::Exact(idx, address, len, ask));
         }
     }
 
@@ -11143,9 +11290,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        let idx = deferred.step_shadow(shadow);
+        deferred.copies.push(Step::GpuWrite(idx, address, len));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -11702,7 +11849,9 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        for step in &self.deferred().copies {
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
+        let deferred = self.deferred();
+        for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -11735,10 +11884,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -11772,10 +11923,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -11797,59 +11950,63 @@ impl HostList {
                     drop(read);
                     len
                 }
-                Step::Refresh(shadow, address, len, ask) => {
+                &Step::Refresh(shadow_idx, address, len, ask) => {
+                    let shadow = &deferred.step_shadows[shadow_idx as usize];
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Refreshes, 1);
-                        add(C::RefreshBytes, *len as u64);
+                        add(C::RefreshBytes, len as u64);
                     }
                     // What other copies' shaders write there, from them on
                     // the card behind the flights ([`refresh_late`]): those
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                    batch.add(shadow, *address, *len, *ask);
+                        });
+                    }
+                    batch.add(shadow, address, len, ask);
                     continue;
                 }
-                Step::Exact(shadow, address, len, ask) => {
+                &Step::Exact(shadow_idx, address, len, ask) => {
+                    let shadow = &deferred.step_shadows[shadow_idx as usize];
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Refreshes, 1);
-                        add(C::RefreshBytes, *len as u64);
+                        add(C::RefreshBytes, len as u64);
                     }
-                    batch.add_exact(shadow, *address, *len, *ask);
+                    batch.add_exact(shadow, address, len, ask);
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
@@ -11871,7 +12028,8 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::GpuWrite(shadow, address, len) => {
+                &Step::GpuWrite(shadow_idx, address, len) => {
+                    let shadow = &deferred.step_shadows[shadow_idx as usize];
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -11884,7 +12042,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                    shadow.writing(*address, *len);
+                    shadow.writing(address, len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -11935,6 +12093,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// One-slot fast cache for consecutive steps on the same copy (`0` = empty).
+    last_key: usize,
+    last_at: usize,
 }
 
 /// What a batch has gathered for one copy.
@@ -11958,10 +12119,14 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if key == self.last_key {
+            return &mut self.refreshes[self.last_at];
+        }
         let at = match self.index.get(&key) {
             Some(&at) => at,
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
@@ -11972,9 +12137,11 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     exact_members: Vec::new(),
                 });
-                self.refreshes.len() - 1
+                at
             }
         };
+        self.last_key = key;
+        self.last_at = at;
         &mut self.refreshes[at]
     }
 
@@ -12014,6 +12181,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_key = 0;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -12074,6 +12242,7 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_key = 0;
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {

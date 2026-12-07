@@ -894,6 +894,11 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        // SAFETY: the title passes one of our lists (`host_list` checked non-null).
+        unsafe { &(*this.cast::<List>()).state }
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_counts();
         host.close();
     }
     S_OK
@@ -1017,19 +1022,44 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        // Stack fast path for up to 16 barriers (15 + optional UAV barrier);
+        // spills to `more` only for larger batches.
+        let mut fixed = [UAV_BARRIER; 16];
+        let mut n = 0usize;
+        let mut more: Vec<Barrier> = Vec::new();
+        let mut buffer_wait = false;
+        let mut push = |b: Barrier| {
+            if more.is_empty() && n < fixed.len() {
+                fixed[n] = b;
+                n += 1;
+            } else {
+                if more.is_empty() {
+                    more.reserve(barriers.len() + 1);
+                    more.extend_from_slice(&fixed[..n]);
+                }
+                more.push(b);
+            }
+        };
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                push(hb);
+            }
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if !buffer_wait
+                && b.kind != 1
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
+            {
+                buffer_wait = true;
+            }
+        }
+        if buffer_wait {
+            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if more.is_empty() { &fixed[..n] } else { &more };
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1490,11 +1520,11 @@ fn read_back(
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
-        Some((copy.buffer.clone(), title))
+        Some((copy, title))
     } else {
         None
     };
-    if let Some((buffer, placed)) = owned {
+    if let Some((copy, placed)) = owned {
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1503,7 +1533,7 @@ fn read_back(
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
         let mut to = dst;
-        to.resource = buffer.as_raw().cast_const().cast();
+        to.resource = copy.buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
@@ -1621,11 +1651,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1643,15 +1670,15 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
+            } else {
+                // The console clips a larger source to the destination; `list7` inherits `ID3D12GraphicsCommandList1`.
                 let rect = RECT {
                     left: 0,
                     top: 0,
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,

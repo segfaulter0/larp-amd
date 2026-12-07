@@ -305,7 +305,8 @@ struct SetInner {
 
 /// Sets not yet ended, now (the slots they hold are counted from
 /// [`OPEN_SETS`] when asked, not at each view made); sets given back after
-/// they ended and slots they held, since the start.
+/// they ended and slots they held, since the start (diagnostics builds).
+#[cfg(feature = "diagnostics")]
 static SETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// The sets not ended: what a change looks through ([`changed`]).
@@ -318,6 +319,7 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
 impl FrameSet {
     fn new() -> Arc<Self> {
+        #[cfg(feature = "diagnostics")]
         SETS[0].fetch_add(1, Relaxed);
         let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +372,7 @@ impl Drop for FrameSet {
     /// only then do they wait, with its views and resources ([`retire`]).
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(feature = "diagnostics")]
         SETS[0].fetch_sub(1, Relaxed);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
@@ -447,8 +450,11 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
         let SetInner { slots, resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            SETS[2].fetch_add(1, Relaxed);
+            SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        }
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
@@ -576,7 +582,7 @@ impl Drop for Live {
 
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
-static SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// The host copy that answers for addresses in `[start, end)` may be
@@ -605,8 +611,8 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                let key = e.key().load(Acquire);
+                if answers(key, generation) && e.key().compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
                     moved_now();
                     count(N::Cleared);
                 }
@@ -619,8 +625,8 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                let key = e.key().load(Acquire);
+                if answers(key, generation) && e.key().compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
                     moved_now();
                     count(N::Cleared);
                 }
@@ -681,7 +687,7 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
 /// list named shows the same view until the list ends ([`Live`]), and
 /// nothing met it, so the list's word for it stands.
-static MOVED: AtomicU64 = AtomicU64::new(0);
+static MOVED: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 
 fn moved_now() {
     MOVED.fetch_add(1, Release);
@@ -762,26 +768,27 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+/// Hot lookup fields (`key`, `staged`, `stamp`, `resolved`) are packed into
+/// the first 64-byte cache line (aligned off `ArcInner`'s refcounts), while
+/// mutable atomics (`used`, `met`, used only by `SHARED`) sit on a trailing
+/// cache line so `touch`/`changed` never dirty read-only fields.
+#[repr(C)]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
     /// The record's words (generation above, `i` below).
     key: u64,
-    /// The addresses whose changes the view is made again for ([`range`]).
-    range: Option<(u64, u64)>,
+    staged: Staged,
     /// [`SEQ`] when its making began: every change up to it was there for
     /// the making to see.
     stamp: u64,
-    /// Kept by address ([`SHARED`]): a change told since its making met
-    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
-    /// answers no more.
-    met: AtomicBool,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
     /// outside buffers goes only when nothing holds either,
     /// `crate::shadow::let_go_idle`).
     resolved: Option<Resolved>,
+    /// The addresses whose changes the view is made again for ([`range`]).
+    range: Option<(u64, u64)>,
+    view: View,
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -792,69 +799,178 @@ pub(crate) struct Kept {
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
-    used: AtomicU64,
+    used: Apart<AtomicU64>,
+    /// Kept by address ([`SHARED`]): a change told since its making met
+    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
+    /// answers no more.
+    met: AtomicBool,
 }
 
-/// The kept views of table entries, by the entry's index, in pages made at
-/// their first use.
-#[derive(Default)]
-struct Entry {
+/// Hot read-mostly fields of a table entry: 16 bytes, 16-byte aligned (4 per
+/// 64-byte cache line, never straddling a line), separated from `used`
+/// (written on frame boundaries) and `cold` (`Mutex` + `generation`).
+#[repr(C, align(16))]
+struct HotSlot {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
-    /// The frame of its last use plus one (written at most once a frame,
-    /// [`touch`]); 0: it holds no view.
-    used: AtomicU64,
-    /// Its kept view, made and let go under this lock.
-    kept: Mutex<Option<Arc<Kept>>>,
     /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
     /// stored before the key that names its slot, and cleared or replaced
     /// before the view is let go ([`retire`]); null none.
     view: AtomicPtr<Kept>,
+}
+
+const _: () = assert!(size_of::<HotSlot>() == 16);
+
+/// Cold fields of a table entry, touched only on miss, create, release, or sweep.
+struct ColdEntry {
+    /// Its kept view, made and let go under this lock.
+    kept: Mutex<Option<Arc<Kept>>>,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
-/// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+/// One page of [`Table`] entries in Structure-of-Arrays layout so `quick` and
+/// `take_entry` read dense, cache-line-aligned `(key, view)` pairs with zero
+/// false sharing against `used` (`touch`) or `cold` (`Mutex`/`generation`).
+#[repr(C, align(64))]
+struct Page {
+    slots: [HotSlot; PAGE],
+    /// The frame of each entry's last use plus one (written at most once a
+    /// frame, [`touch`]); 0: it holds no view.
+    used: [AtomicU64; PAGE],
+    cold: Box<[ColdEntry]>,
+}
 
-impl Table {
-    /// Entry `i`, its page made now if it is not yet; none past the table.
-    fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
-        page.get(i as usize % PAGE)
-    }
-
-    /// Entry `i`, if its page is made.
-    fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+impl Page {
+    fn alloc() -> *mut Self {
+        let cold: Box<[ColdEntry]> = (0..PAGE)
+            .map(|_| ColdEntry {
+                kept: Mutex::new(None),
+                generation: AtomicU32::new(0),
+            })
+            .collect();
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `Page` has non-zero size, `slots` (`AtomicU64`, `AtomicPtr`)
+        // and `used` (`AtomicU64`) are valid when zero-initialized, and `cold`
+        // is initialized via `ptr::write` before publishing the pointer.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            std::ptr::addr_of_mut!((*ptr).cold).write(cold);
+        }
+        ptr
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+#[derive(Clone, Copy)]
+struct EntryRef {
+    page: &'static Page,
+    at: usize,
+}
+
+impl EntryRef {
+    #[inline(always)]
+    fn key(self) -> &'static AtomicU64 {
+        &self.page.slots[self.at].key
+    }
+
+    #[inline(always)]
+    fn view(self) -> &'static AtomicPtr<Kept> {
+        &self.page.slots[self.at].view
+    }
+
+    #[inline(always)]
+    fn used(self) -> &'static AtomicU64 {
+        &self.page.used[self.at]
+    }
+
+    #[inline(always)]
+    fn kept(self) -> &'static Mutex<Option<Arc<Kept>>> {
+        &self.page.cold[self.at].kept
+    }
+
+    #[inline(always)]
+    fn generation(self) -> &'static AtomicU32 {
+        &self.page.cold[self.at].generation
+    }
+}
+
+/// Entries by index, in pages made at their first use.
+struct Table {
+    pages: [AtomicPtr<Page>; PAGES],
+    init: Mutex<()>,
+}
+
+impl Table {
+    const fn new() -> Self {
+        Table {
+            pages: [const { AtomicPtr::new(std::ptr::null_mut()) }; PAGES],
+            init: Mutex::new(()),
+        }
+    }
+
+    /// Entry `i`, its page made now if it is not yet; none past the table.
+    #[inline]
+    fn entry(&'static self, i: u32) -> Option<EntryRef> {
+        let slot = self.pages.get(i as usize / PAGE)?;
+        let mut ptr = slot.load(Acquire);
+        if ptr.is_null() {
+            let _guard = self.init.lock().unwrap_or_else(|e| e.into_inner());
+            ptr = slot.load(Relaxed);
+            if ptr.is_null() {
+                ptr = Page::alloc();
+                slot.store(ptr, Release);
+            }
+        }
+        // SAFETY: `ptr` was allocated by `Page::alloc`, published with `Release`,
+        // and lives for `'static`.
+        Some(EntryRef { page: unsafe { &*ptr }, at: i as usize % PAGE })
+    }
+
+    /// Entry `i`, if its page is made.
+    #[inline]
+    fn made(&'static self, i: u32) -> Option<EntryRef> {
+        let ptr = self.pages.get(i as usize / PAGE)?.load(Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` was allocated by `Page::alloc`, published with `Release`,
+        // and lives for `'static`.
+        Some(EntryRef { page: unsafe { &*ptr }, at: i as usize % PAGE })
+    }
+}
+
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
-/// The flag of [`Entry::key`] in the generation's kind bits (0 for a
+static PLACED_TABLE: Table = Table::new();
+/// The flag of [`HotSlot::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
-fn entry(i: u32) -> Option<&'static Entry> {
+#[inline]
+fn entry(i: u32) -> Option<EntryRef> {
     TABLE.entry(i)
 }
 
 /// The table's entry `i`, if its page is made.
-fn entry_made(i: u32) -> Option<&'static Entry> {
+#[inline]
+fn entry_made(i: u32) -> Option<EntryRef> {
     TABLE.made(i)
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -996,19 +1112,21 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
         count(N::NamedAgain);
         return Some(found);
     }
-    let i = match named.free.pop() {
-        Some(i) => i,
+    let (i, e) = match named.free.pop() {
+        Some(i) => (i, PLACED_TABLE.entry(i)?),
         None => {
             let i = named.next;
-            PLACED_TABLE.entry(i)?;
+            let e = PLACED_TABLE.entry(i)?;
             named.next += 1;
-            i
+            (i, e)
         }
     };
-    let e = PLACED_TABLE.entry(i)?;
     // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
-    let generation = e.generation.load(Acquire).max(1);
-    e.generation.store(generation, Release);
+    let mut generation = e.generation().load(Relaxed);
+    if generation == 0 {
+        generation = 1;
+        e.generation().store(1, Release);
+    }
     named.by_record.insert(key, (i, generation));
     named.by_place.entry(place).or_default().push((i, key));
     count(N::Named);
@@ -1034,9 +1152,9 @@ pub(crate) fn left(start: u64, end: u64) {
                 // The generation first: a making that stores its view after
                 // this looks at it again and clears what it stored
                 // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
+                let generation = e.generation().load(Acquire);
+                e.generation().store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                if e.key().swap(0, AcqRel) != 0 {
                     moved_now();
                 }
             }
@@ -1112,7 +1230,7 @@ pub(crate) struct Quick {
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
+            let key = entry_made(r.i)?.key().load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, r.generation).then_some(Quick {
                 index: key as u32,
@@ -1120,14 +1238,28 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 carried: false,
             })
         }
-        PLACED | MIP => {
-            if r.generation >> KIND_SHIFT == PLACED
-                && let Some(c) = carried(r)
-            {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+        PLACED => {
+            let [.., position, check] = r.carried;
+            if check == 0 || position == BYTES {
+                return None;
             }
+            if position == ENTRY {
+                let (i, generation) = carried_entry(r)?;
+                let key = PLACED_TABLE.made(i)?.key().load(Acquire);
+                let flags = (key >> 32) as u32;
+                answers(key, generation).then_some(Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                })
+            } else {
+                let c = carried(r)?;
+                Some(Quick { index: c.index, texture: false, carried: true })
+            }
+        }
+        MIP => {
             let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+            let key = PLACED_TABLE.made(i)?.key().load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, generation).then_some(Quick {
                 index: key as u32,
@@ -1360,12 +1492,19 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
+            let [.., position, check] = r.carried;
+            if check == 0 || position == BYTES {
+                return take_placed(r.i, r.generation, true);
+            }
+            if position == ENTRY {
+                return take_entry(r, true);
+            }
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            take_placed(r.i, r.generation, true)
         }
         MIP => take_entry(r, true),
         _ => Got::Gone,
@@ -1379,16 +1518,31 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;
-            let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
+            let kept = kept_answering(e, e.key().load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
-            Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
-                Got::Staged(taken) => Some(taken),
-                _ => None,
-            },
-        },
+        PLACED => {
+            let [.., position, check] = r.carried;
+            if check == 0 || position == BYTES {
+                return match take_placed(r.i, r.generation, false) {
+                    Got::Staged(taken) => Some(taken),
+                    _ => None,
+                };
+            }
+            if position == ENTRY {
+                return match take_entry(r, false) {
+                    Got::Staged(taken) => Some(taken),
+                    _ => None,
+                };
+            }
+            match carried(r).and_then(|c| take_carried(&c)) {
+                Some(taken) => Some(taken),
+                None => match take_placed(r.i, r.generation, false) {
+                    Got::Staged(taken) => Some(taken),
+                    _ => None,
+                },
+            }
+        }
         MIP => match take_entry(r, false) {
             Got::Staged(taken) => Some(taken),
             _ => None,
@@ -1409,12 +1563,14 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
+#[inline]
 fn now() -> u64 {
     crate::frame::current() + 1
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
 /// frame's, so a view's word is written once a frame, not at every use.
+#[inline]
 fn touch(used: &AtomicU64, now: u64) {
     if used.load(Relaxed) != now {
         used.store(now, Relaxed);
@@ -1424,6 +1580,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1434,14 +1591,15 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 }
 
 /// The kept view entry `e` answers with, its key being `key`, as
-/// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
+/// [`kept_answers`]: read from the entry's place for it ([`HotSlot::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
-fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+#[inline]
+fn kept_answering(e: EntryRef, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
     }
-    let kept = e.view.load(Acquire).cast_const();
+    let kept = e.view().load(Acquire).cast_const();
     (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
 }
 
@@ -1449,11 +1607,11 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(e: EntryRef, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
-    e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
-    e.used.store(now, Relaxed);
-    let was = e.key.swap(new, AcqRel);
+    e.view().store(Arc::as_ptr(kept).cast_mut(), Release);
+    e.used().store(now, Relaxed);
+    let was = e.key().swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
     }
@@ -1462,7 +1620,6 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1474,15 +1631,16 @@ fn take_kept(i: u32, generation: u32) -> Got {
             None => Got::Gone,
         };
     };
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
+    if let Some(kept) = kept_answering(e, e.key().load(Acquire), generation, None) {
+        touch(e.used(), now());
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
+    let now = now();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
-    let key = e.key.load(Acquire);
+    let mut held = e.kept().lock().unwrap_or_else(|e| e.into_inner());
+    let key = e.key().load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
-        touch(&e.used, now);
+        touch(e.used(), now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     let Some(view) = view_at(i, generation) else {
@@ -1527,7 +1685,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     }
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
-    if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+    if view_at(i, generation).is_none() && e.key().compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
@@ -1546,21 +1704,21 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
+    if let Some(kept) = kept_answering(e, e.key().load(Acquire), generation, Some(words)) {
+        touch(e.used(), now());
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
+    let now = now();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
-    let key = e.key.load(Acquire);
+    let mut held = e.kept().lock().unwrap_or_else(|e| e.into_inner());
+    let key = e.key().load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
-        touch(&e.used, now);
+        touch(e.used(), now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     // The entry ended since the record was written ([`left`]): the record
     // names its view by its words.
-    if e.generation.load(Acquire) != generation {
+    if e.generation().load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
         return take_placed(r.i, r.generation, make);
@@ -1607,7 +1765,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     }
     // The entry ended while its view was made ([`left`] found its key not
     // yet there): forgotten here.
-    if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+    if e.generation().load(Acquire) != generation && e.key().compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
@@ -1818,15 +1976,15 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         why: crate::nullviews::last(),
     };
     Ok(Arc::new(Kept {
-        staged,
-        view,
         key,
-        range,
+        staged,
         stamp,
-        met: AtomicBool::new(false),
         resolved,
+        range,
+        view,
         texture,
-        used: AtomicU64::new(0),
+        used: Apart(AtomicU64::new(0)),
+        met: AtomicBool::new(false),
     }))
 }
 
@@ -2066,8 +2224,8 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        let key = e.key().load(Acquire);
+        if answers(key, generation) && e.key().compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
             moved_now();
             count(N::Cleared);
         }
@@ -2134,29 +2292,35 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
-                let used = e.used.load(Relaxed);
+        for (p, page_ptr) in table.pages.iter().enumerate() {
+            let ptr = page_ptr.load(Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: pages live for `'static` once published with `Release`.
+            let page = unsafe { &*ptr };
+            for n in 0..PAGE {
+                let e = EntryRef { page, at: n };
+                let used = e.used().load(Relaxed);
                 if used == 0 {
                     continue;
                 }
-                let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                let key = e.key().load(Acquire);
+                if key != 0 && (used + IDLE_FRAMES >= now || e.key().compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                     continue;
                 }
                 if key != 0 {
                     moved_now();
                 }
                 // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = e.kept.try_lock() else { continue };
-                if e.key.load(Acquire) != 0 {
+                let Ok(mut held) = e.kept().try_lock() else { continue };
+                if e.key().load(Acquire) != 0 {
                     continue;
                 }
-                e.used.store(0, Relaxed);
+                e.used().store(0, Relaxed);
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
-                e.view.store(std::ptr::null_mut(), Release);
+                e.view().store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
                     count(let_go);
                     retire(Ended::Kept(kept));
@@ -2408,12 +2572,20 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for page in TABLE.pages.iter().filter_map(|p| {
+        let ptr = p.load(Acquire);
+        // SAFETY: pages live for `'static` once published with `Release`.
+        (!ptr.is_null()).then(|| unsafe { &*ptr })
+    }) {
+        kept += page.slots.iter().filter(|s| s.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for page in PLACED_TABLE.pages.iter().filter_map(|p| {
+        let ptr = p.load(Acquire);
+        // SAFETY: pages live for `'static` once published with `Release`.
+        (!ptr.is_null()).then(|| unsafe { &*ptr })
+    }) {
+        kept_named += page.slots.iter().filter(|s| s.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
