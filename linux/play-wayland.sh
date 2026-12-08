@@ -52,6 +52,8 @@ Key environment variables (also configurable in ~/.config/larp/linux.env):
   LARP_XESS_FG             Optional (2) Intel XeSS 2x Frame Generation (auto-caps base to 30 for 60 presented)
   LARP_FRAME_RATE          Base frame-rate cap (defaults to 30 when LARP_XESS_FG>=2, else 60)
   LARP_EVEN_PACING         Even base frame pacing (defaults to 1)
+  LARP_UPSCALER_SCALE      Optional render scale override (e.g. 0.77 for Ultra Quality 2656x1104 at 3440x1440)
+  LARP_DISPLAY_MODE        Window mode: borderless (default) or windowed
   LARP_STATS=1             Log 2 s VRAM / GTT / GPU busy / RSS / CPU telemetry alongside play.log
 EOF
 }
@@ -198,7 +200,8 @@ export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
 export LARP_PIPELINE_WAIT_MS="${LARP_PIPELINE_WAIT_MS:-8}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-16}"
-export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-windowed}"
+export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-borderless}"
+[[ -n "${LARP_UPSCALER_SCALE:-}" ]] && export LARP_UPSCALER_SCALE
 [[ -n "${LARP_KEPT_MIPS_MB:-}" ]] && export LARP_KEPT_MIPS_MB
 [[ -n "${LARP_MEMORY_ORPHANS:-}" ]] && export LARP_MEMORY_ORPHANS
 [[ -n "${LARP_PIPELINE_HOLD:-}" ]] && export LARP_PIPELINE_HOLD
@@ -250,6 +253,8 @@ LARP_FRAME_RATE:     $LARP_FRAME_RATE
 LARP_EVEN_PACING:    $LARP_EVEN_PACING
 LARP_LOOP_EXIT:      $LARP_LOOP_EXIT
 LARP_JOIN_EDGES:     $LARP_JOIN_EDGES
+LARP_UPSCALER_SCALE: ${LARP_UPSCALER_SCALE:-settings.ini}
+LARP_DISPLAY_MODE:   $LARP_DISPLAY_MODE
 RUN_ARGS:            ${RUN_ARGS[*]}
 EOF
   exit 0
