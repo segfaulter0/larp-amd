@@ -330,6 +330,21 @@ fn setting_label(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    // The HUD options act only where the output is drawn natively here (3440x1440, 5120x1440 and
+    // the 16:9 sizes): elsewhere the menu says so in place of what they do, and at 16:9, where
+    // `centered` and `screen edges` are the same stage, that the position makes no difference.
+    if matches!(def.target, larp_game::settings::Target::HudPlacement | larp_game::settings::Target::HudScale) {
+        if larp_gpu::hud_layout::series_s() {
+            return larp_core::i18n::text("setting.hud.series_s");
+        }
+        match larp_core::NATIVE_OUTPUT.get() {
+            None => return larp_core::i18n::text("setting.hud.no_effect"),
+            Some(&(w, h)) if def.target == larp_game::settings::Target::HudPlacement && u64::from(w) * 9 == u64::from(h) * 16 => {
+                return larp_core::i18n::text("setting.hud.same_at_16_9");
+            }
+            Some(_) => {}
+        }
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }

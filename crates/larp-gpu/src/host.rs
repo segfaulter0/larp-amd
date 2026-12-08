@@ -13608,7 +13608,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The chosen output size, not the biggest plane: a 3840x2160 interface plane
+        // must not make a 5120x1440 output 5120x2160 (`output_mode`).
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|plane| (plane.2, plane.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

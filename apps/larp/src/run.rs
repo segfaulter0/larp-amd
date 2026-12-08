@@ -171,13 +171,38 @@ pub fn run(
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
-    if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+    let series_s = matches!(console, Console::SeriesS);
+    if series_s && larp_hle::modules::d3d12x::virtual_hud_wanted() {
+        println!("hud            the virtual HUD is for Series X: the HUD options are ignored on Series S");
+    }
+    // With the virtual HUD the title's own 4K output is the 16:9 case of the HUD scale too.
+    let requested = larp_hle::settings::requested_resolution()
+        .or_else(|| larp_hle::modules::d3d12x::virtual_hud().then_some((3840, 2160)));
+    if let Some(res) = requested {
+        if larp_hle::modules::d3d12x::native_output(res) {
+            // larpcity/larp's native ultrawide output (the HUD placement and
+            // scale options belong to it): the interface is drawn on the
+            // title's 3840x2160 stage and placed by the layer.
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+                // The experimental virtual HUD: the title's interface size is redirected to a
+                // stage the HUD options choose.
+                // Start at the largest stage: the interface plane and the memory pool are made
+                // once, at this size, and the first frame reset applies the chosen one.
+                let size = larp_hle::modules::d3d12x::maximum_virtual_size(res)
+                    .context("HUD dimensions exceed supported texture limits")?;
+                let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                size
+            } else {
+                (3840, 2160)
+            };
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+            let _ = larp_core::NATIVE_OUTPUT.set(res);
+            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        } else {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+        }
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -205,6 +230,13 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    if larp_hle::modules::d3d12x::virtual_hud()
+        && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
+        && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
+        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
+    {
+        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
+    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());

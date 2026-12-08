@@ -68,6 +68,9 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            // The HUD options are taken at the title's frame reset (where the output size lets
+            // them act, see the menu's note), never at the next start.
+            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale) => When::Reset,
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -272,6 +275,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // One of the option's own values, by its text.
+        Target::HudPlacement | Target::HudScale => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -315,6 +322,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+        Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -367,9 +376,13 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
-            String::new()
-        }
+        Target::Language
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::HudPlacement
+        | Target::HudScale
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -507,6 +520,14 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        // The native ultrawide output is presented at its own size whatever planes the title
+        // draws (its 3840x2160 interface plane).
+        if let Some(value) = o.written()
+            && larp_gpu::hud_layout::native_output(size_of(value))
+        {
+            let (width, height) = size_of(value);
+            larp_gpu::set_present_size(width, height);
+        }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
@@ -682,6 +703,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Language => None,
         }
     }
@@ -706,11 +729,20 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 // For non-16:9 ultrawide outputs (e.g. 3440x1440), keep the single-plane UI so
                 // the ultrawide UI-root scaling patches preserve native 21:9 HUD proportions.
+                // 3440x1440 and 5120x1440 are the exception: larpcity/larp's native
+                // ultrawide output draws the interface on the legacy 3840x2160 stage.
                 let is_non_16_9 = h > 0 && ((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() > 0.02;
-                if (w, h) != (3840, 2160) && !is_non_16_9 {
+                let native_ultrawide = matches!((w, h), (3440, 1440) | (5120, 1440));
+                if (w, h) != (3840, 2160) && (!is_non_16_9 || native_ultrawide) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, 3840.0);
-                    write(block, 0x640, Kind::U32, 2160.0);
+                    let active = if larp_gpu::hud_layout::virtual_hud() {
+                        larp_gpu::hud_layout::active_virtual_size()
+                    } else {
+                        None
+                    };
+                    let legacy = legacy_ui_size(active);
+                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
+                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
             }
             Target::UpscalerScale
@@ -725,6 +757,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Language => {}
         }
     }
@@ -894,6 +928,13 @@ pub unsafe fn asking(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// Resolves the legacy UI surface size (`+0x63C/+0x640`) for the output sizes that use the
+/// native ultrawide output. Only uses a virtual HUD layout when `ultrawide_output` actually
+/// installed one; otherwise `(3840, 2160)` matches the patched UI memory pool.
+fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
+    active_virtual.unwrap_or((3840, 2160))
 }
 
 /// The calling thread, for the log.

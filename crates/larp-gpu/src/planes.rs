@@ -326,6 +326,17 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// How much wider than the buffer's shape the window shows it: the window's aspect over the
+/// buffer's. `None` when they match within 1% or `LARP_STRETCH=1` leaves the stretch be.
+pub(crate) fn window_stretch(buf: [u32; 2]) -> Option<f32> {
+    aspect_viewport(buf)?;
+    let win = crate::host::shown_client_size()?;
+    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
+        return None;
+    }
+    Some((win[0] as f32 / win[1] as f32) / (buf[0] as f32 / buf[1] as f32))
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -397,7 +408,8 @@ pub(crate) fn record_to(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let window_viewport = aspect_viewport(size);
+        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -405,12 +417,63 @@ pub(crate) fn record_to(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        // The experimental virtual HUD: the title draws the interface in the top-left `stage`
+        // of a plane that keeps the size it was made at, so the plane is drawn with a viewport
+        // that shows that part alone, filling the output (`screen edges`) or its middle (`centered`).
+        let mut scissor = RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 };
+        let mut cropped = false;
+        if blend
+            && crate::hud_layout::virtual_hud()
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && let Some((stage_w, stage_h)) = crate::hud_layout::active_virtual_size()
+        {
+            let source = plane.GetDesc();
+            let (plane_w, plane_h) = (source.Width as f32, source.Height as f32);
+            let (stage_w, stage_h) = (stage_w as f32, stage_h as f32);
+            if stage_w <= plane_w && stage_h <= plane_h && (stage_w < plane_w || stage_h < plane_h) {
+                // `vp` is where the whole output picture is shown. When the window's shape is not
+                // the output's, Windows stretches the buffer afterwards, so the stage is placed
+                // by its share of the output picture (aspect against the output's), not by square
+                // pixels of the buffer: the stage fills the picture's height, or its width if wider.
+                let stage_aspect = stage_w / stage_h;
+                let output_aspect = size[0] as f32 / size[1] as f32;
+                let dest_w = vp.Width * (stage_aspect / output_aspect).min(1.0);
+                let dest_h = vp.Height * (output_aspect / stage_aspect).min(1.0);
+                let dest_x = vp.TopLeftX + (vp.Width - dest_w) * 0.5;
+                let dest_y = vp.TopLeftY + (vp.Height - dest_h) * 0.5;
+                scissor = RECT {
+                    left: dest_x.floor() as i32,
+                    top: dest_y.floor() as i32,
+                    right: (dest_x + dest_w).ceil() as i32,
+                    bottom: (dest_y + dest_h).ceil() as i32,
+                };
+                vp.TopLeftX = dest_x;
+                vp.TopLeftY = dest_y;
+                vp.Width = dest_w * plane_w / stage_w;
+                vp.Height = dest_h * plane_h / stage_h;
+                cropped = true;
+            }
+        }
+        let mut pillarboxed = false;
+        if !cropped
+            && (!blend || !crate::hud_layout::active())
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && u64::from(size[0]) * 9 > u64::from(size[1]) * 16
+        {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+                pillarboxed = true;
+            }
+        }
+        if !blend && (window_viewport.is_some() || pillarboxed) {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[scissor]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }

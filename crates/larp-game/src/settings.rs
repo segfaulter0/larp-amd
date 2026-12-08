@@ -59,6 +59,12 @@ pub enum Target {
     FirstPerson,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
+    /// Experimental radar placement on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0 centered, 1 at the screen's edges.
+    HudPlacement,
+    /// Experimental radar size on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0.5 to 1.5, anchored at the bottom left.
+    HudScale,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -88,6 +94,8 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::HudPlacement => Some("centered"),
+            Target::HudScale => Some("100%"),
         }
     }
 
@@ -108,6 +116,8 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Language => false,
         }
     }
@@ -322,6 +332,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Where the HUD sits: centered in a 16:9 area, or spread to the screen edges.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Size of the whole HUD. Its elements stay anchored to the corners of the HUD area.",
+        target: Target::HudScale,
+        choices: &[c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
     },
     Setting {
         key: "exposure",

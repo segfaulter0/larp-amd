@@ -269,6 +269,48 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
 }
 
+/// `picture` made `1 / stretch` as wide when the screen shows the buffer `stretch` times wider
+/// than it is tall for its shape (`stretch` above 1), or `stretch` times as tall when
+/// it shows it narrower (below 1), each new pixel the mean of the source pixels it covers.
+pub(crate) fn squeeze(picture: Picture, stretch: f32) -> Picture {
+    if !stretch.is_finite() || stretch <= 0.0 || (stretch - 1.0).abs() < 0.01 {
+        return picture;
+    }
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    let (new_w, new_h) = if stretch > 1.0 {
+        (((width as f32 / stretch).round() as usize).max(1), height)
+    } else {
+        (width, ((height as f32 * stretch).round() as usize).max(1))
+    };
+    let mut pixels = Vec::with_capacity(new_w * new_h);
+    for y in 0..new_h {
+        for x in 0..new_w {
+            // The source span this pixel covers, along the squeezed axis only.
+            let (x0, x1, y0, y1) = if stretch > 1.0 {
+                (x as f32 * width as f32 / new_w as f32, (x + 1) as f32 * width as f32 / new_w as f32, y as f32, (y + 1) as f32)
+            } else {
+                (x as f32, (x + 1) as f32, y as f32 * height as f32 / new_h as f32, (y + 1) as f32 * height as f32 / new_h as f32)
+            };
+            let mut sum = [0.0f32; 3];
+            let mut weight = 0.0f32;
+            for sy in y0.floor() as usize..(y1.ceil() as usize).min(height) {
+                let wy = (y1.min((sy + 1) as f32) - y0.max(sy as f32)).max(0.0);
+                for sx in x0.floor() as usize..(x1.ceil() as usize).min(width) {
+                    let w = wy * (x1.min((sx + 1) as f32) - x0.max(sx as f32)).max(0.0);
+                    let source = picture.pixels[sy * width + sx];
+                    for c in 0..3 {
+                        sum[c] += f32::from(source[c]) * w;
+                    }
+                    weight += w;
+                }
+            }
+            let weight = weight.max(f32::EPSILON);
+            pixels.push([0, 1, 2].map(|c| (sum[c] / weight).round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    Picture { width: new_w as u32, height: new_h as u32, pixels }
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
@@ -543,7 +585,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size, squeeze};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -649,6 +691,12 @@ mod copy {
             }
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+            // The window's shape is not the output's: Windows stretches the buffer afterwards,
+            // so the panel is made the inverse narrower (or shorter) to look right on the screen.
+            let picture = match crate::planes::window_stretch([width, height]) {
+                Some(stretch) => squeeze(picture, stretch),
+                None => picture,
+            };
             if let Some((prev, _)) = d.buffer.take()
                 && let Some((ptr, cap)) = d.active_map.take()
                 && d.pool.len() < 4
@@ -714,5 +762,21 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod squeeze_tests {
+    use super::*;
+
+    #[test]
+    fn squeeze_narrows_for_a_wider_window_and_shortens_for_a_taller_one() {
+        let picture = |w: u32, h: u32| Picture { width: w, height: h, pixels: vec![[10, 20, 30]; (w * h) as usize] };
+        let wide = squeeze(picture(300, 100), 1.5);
+        assert_eq!((wide.width, wide.height), (200, 100));
+        let tall = squeeze(picture(300, 100), 0.5);
+        assert_eq!((tall.width, tall.height), (300, 50));
+        assert!(wide.pixels.iter().chain(&tall.pixels).all(|p| *p == [10, 20, 30]));
+        assert_eq!(squeeze(picture(30, 10), 1.004).width, 30);
     }
 }
