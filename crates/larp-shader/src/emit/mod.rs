@@ -180,7 +180,7 @@ pub fn loop_report() -> bool {
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
 /// `host::on_wine` tells: the default of the translator switches measured on Windows only.
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     static WINE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         #[cfg(windows)]
         {
@@ -234,6 +234,22 @@ pub fn loop_exit() -> bool {
 /// takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| windows_switch("LARP_JOIN_EDGES"));
+    *ON
+}
+
+/// `LARP_INT_IMAGE_LOAD`: emit `textureLoad.i32` for integer image loads (`16cacd1`).
+/// Fixes purple/corrupted textures and NaN artifacts under Vulkan/vkd3d-proton on Linux
+/// (default on under Wine/vkd3d-proton and native Linux tests, off on native Windows AMD
+/// where `amdxc64` crashed compiling some of the 616 affected compute programs). `0`/`1`
+/// overrides. Part of the shader cache key (`crate::SWITCHES` + `shader_cache::host_values`).
+pub fn int_image_load() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("LARP_INT_IMAGE_LOAD").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => cfg!(not(windows)) || on_wine(),
+        }
+    });
     *ON
 }
 

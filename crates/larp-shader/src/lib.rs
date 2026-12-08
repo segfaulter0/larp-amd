@@ -60,6 +60,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
+    "LARP_INT_IMAGE_LOAD",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
