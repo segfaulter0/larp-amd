@@ -2128,6 +2128,13 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether to avoid widening per-lane descriptor skips (`9c7e942`): only on native Windows AMD
+/// (`amdxc64.dll` crashes on `c1eee35dbc50a9ef`, larp-amd #348). Under Wine/Proton (Mesa RADV),
+/// RADV compiles the widened form cleanly and matches `v2` lighting/bloom without artifacts.
+pub(super) fn amd_split_joins() -> bool {
+    host_is_amd() && !super::on_wine()
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -9502,16 +9509,15 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
-        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
-        // widening makes of such a program (an access violation while the pipeline is made,
-        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
-        // with the handle non-uniform compiles. The handle is each lane's own there, as on
-        // the other hosts' paths that do not widen.
+        // Not on a native Windows AMD host: AMD's Windows D3D12 shader compiler (amdxc64.dll)
+        // crashes on what widening makes of c1eee35dbc50a9ef (larp-amd #348). Under Wine/Proton
+        // (Mesa RADV / vkd3d-proton), RADV compiles the widened form cleanly and avoids
+        // NonUniformResourceIndex lighting/bloom corruption.
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
-            && !host_is_amd()
+            && !amd_split_joins()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
