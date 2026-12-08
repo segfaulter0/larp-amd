@@ -42,7 +42,7 @@ Key environment variables (also configurable in ~/.config/larp/linux.env):
   LARP_AMD_FFX_DLL         Optional amdxcffx64.dll for RDNA 4 FSR 4 upgrades
   LARP_MESA_ICD            Optional custom Mesa Vulkan ICD JSON path
   LARP_FSR_PATH            Optional AMD FidelityFX / FSR DLL directory (auto-detected if beside larp.exe)
-  LARP_ALIAS_SHARE         Share alias-pool host copies (defaults to 1 on AMD RADV, saving ~1-1.5 GiB VRAM)
+  LARP_ALIAS_SHARE         Optional (0|1) alias-pool sharing override (auto: off on >=12 GiB cards to avoid stale post-process tiles, on under 10 GiB)
   LARP_CARD_BUDGET         Optional --card-budget MB (e.g. 12500 for 16 GiB GPUs at ultrawide/4K)
   LARP_STREAM_BUDGET       Optional --stream-budget MB (e.g. 4200 for 16 GiB GPUs at ultrawide/4K)
   LARP_KEPT_MIPS_MB        Optional MiB cap on kept texture mip levels (e.g. 512)
@@ -167,7 +167,7 @@ if [[ "$GPU_VENDOR" == "amd" ]]; then
   export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-16G}"
   export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
   export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
-  export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
+  [[ -n "${LARP_ALIAS_SHARE:-}" ]] && export LARP_ALIAS_SHARE
   export LARP_LOOP_EXIT="${LARP_LOOP_EXIT:-1}"
   export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
   export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$(nproc 2>/dev/null || echo 16)}"
@@ -187,7 +187,7 @@ export LARP_DATA_DIR="${LARP_DATA_DIR:-$(winpath "$DATA_DIR")}"
 export LARP_AGILITY=0
 export LARP_TITLE_WATCHDOG="${LARP_TITLE_WATCHDOG:-0}"
 if [[ -z "${LARP_FRAME_RATE:-}" ]]; then
-  if [[ "${LARP_XESS_FG:-0}" =~ ^[0-9]+$ ]] && (( LARP_XESS_FG >= 2 )); then
+  if [[ "${LARP_XESS_FG:-0}" =~ ^[0-9]+$ ]] && (( ${LARP_XESS_FG:-0} >= 2 )); then
     LARP_FRAME_RATE=30
   else
     LARP_FRAME_RATE=60
