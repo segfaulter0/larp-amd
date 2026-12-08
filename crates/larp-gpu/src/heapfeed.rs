@@ -285,8 +285,43 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 fn count(at: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Number of threads currently running lock-free `take()` copies into upload
+/// slices reserved under [`FEED`]. `take_for_send`/`send` wait for this to hit
+/// zero after draining `feed.queued` so every drained copy is complete before
+/// GPU submission.
+static IN_FLIGHT_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[must_use = "queued heapfeed copy must be run after releasing FEED"]
+struct CopyJob {
+    src: usize,
+    dst: usize,
+    len: usize,
+}
+
+impl CopyJob {
+    #[inline]
+    fn run(self) {
+        take(self.src, self.dst as *mut u8, self.len);
+    }
+}
+
+impl Drop for CopyJob {
+    fn drop(&mut self) {
+        IN_FLIGHT_COPIES.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn wait_in_flight_copies() {
+    while IN_FLIGHT_COPIES.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -325,7 +360,11 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    /// Reserves upload memory for `[from, to)` and queues its copy under `FEED`.
+    /// Without the diagnostics model check, returns `Some(CopyJob)` so the
+    /// caller executes `take()` outside the global `FEED` mutex in parallel;
+    /// `IN_FLIGHT_COPIES` is incremented before returning.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<CopyJob>, Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -339,12 +378,12 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
             QUEUED.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(None);
         }
-        take(from, data, to - from);
+        IN_FLIGHT_COPIES.fetch_add(1, Ordering::AcqRel);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
-        Ok(())
+        Ok(Some(CopyJob { src: from, dst: data as usize, len: to - from }))
     }
 }
 
@@ -378,24 +417,27 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        let initial_job = match feed.queue(start, start, end, &mut made) {
+            Ok(job) => job,
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
-        }
+        };
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
@@ -409,6 +451,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
+        if let Some(job) = initial_job {
+            job.run();
+        }
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
@@ -497,8 +542,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let mut pending: Vec<CopyJob> = Vec::new();
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -510,24 +557,45 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut single: Option<CopyJob> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
+            if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
+                match feed.queue(start, from, to, &mut made) {
+                    Ok(job) => {
+                        single = job;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, kept as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(job) => {
+                            if let Some(j) = job {
+                                pending.push(j);
+                            }
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -542,8 +610,14 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        if let Some(job) = single {
+            job.run();
+        }
+        for job in pending.drain(..) {
+            job.run();
+        }
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
-        // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
         match want.make() {
@@ -1615,6 +1689,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
+    wait_in_flight_copies();
     if queued.is_empty() {
         return None;
     }
@@ -1639,6 +1714,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
+    wait_in_flight_copies();
     if queued.is_empty() {
         return;
     }

@@ -631,12 +631,16 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+fn skipped_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skipped_hashes();
     if hashes.is_empty() {
         return None;
     }
@@ -646,8 +650,18 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    static ANY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let state = match ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let s = if skipped_hashes().is_empty() { 1 } else { 2 };
+            ANY.store(s, std::sync::atomic::Ordering::Relaxed);
+            s
+        }
+        s => s,
+    };
+    state == 2 && !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

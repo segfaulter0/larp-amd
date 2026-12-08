@@ -9,7 +9,7 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied by an SSE2 routine, only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,10 +35,10 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
-//! failure return, and the kernel then reads the range. The reads above
-//! expect none; one reader relies on it ([`copy_known`] of memory that
-//! may be gone). Guard pages and stack overflows are not taken.
+//! error inside the copy routine (`larp_read_in_place_at..end`) sends the
+//! thread to the failure return, and the kernel then reads the range. The
+//! reads above expect none; one reader relies on it ([`copy_known`] of
+//! memory that may be gone). Guard pages and stack overflows are not taken.
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -48,26 +48,134 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
-    "rep movsb",
+    "cmp r8, 128",
+    "ja 8f",
+    "cmp r8, 32",
+    "ja 6f",
+    "cmp r8, 16",
+    "ja 5f",
+    "cmp r8, 8",
+    "ja 4f",
+    "cmp r8, 4",
+    "jae 3f",
+    "test r8, r8",
+    "jz 9f",
+    // 1..=3 bytes: every load/store strictly inside [0, len).
+    "movzx eax, byte ptr [rdx]",
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx r11d, byte ptr [rdx + r10]",
+    "movzx r9d, byte ptr [rdx + r8 - 1]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r11b",
+    "mov byte ptr [rcx + r8 - 1], r9b",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
+    // 4..=8 bytes.
+    "3:",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "xor eax, eax",
+    "ret",
+    // 9..=16 bytes.
+    "4:",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "xor eax, eax",
+    "ret",
+    // 17..=32 bytes.
+    "5:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    // 33..=128 bytes.
+    "6:",
+    "cmp r8, 64",
+    "ja 7f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
+    "xor eax, eax",
+    "ret",
+    // 65..=128 bytes.
+    "7:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmm4, xmmword ptr [rdx + r8 - 64]",
+    "movdqu xmm5, xmmword ptr [rdx + r8 - 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "movdqu xmm0, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx + r8 - 64], xmm4",
+    "movdqu xmmword ptr [rcx + r8 - 48], xmm5",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    // > 128 bytes: align dst to 16 B, 64 B unrolled SSE2 loop, final 64 B tail.
+    "8:",
+    "test cl, 15",
+    "jz 1f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "mov rax, rcx",
+    "and rax, 15",
+    "mov r9, 16",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    ".p2align 4",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "ja 1b",
+    "movdqu xmm0, xmmword ptr [rdx + r8 - 64]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 48]",
+    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx + r8 - 64], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 48], xmm1",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
+    "9:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
 );
@@ -77,8 +185,9 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    /// Copy body range `[at, end)` and where a fault inside it redirects.
     static larp_read_in_place_at: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
 }
 
@@ -98,11 +207,14 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            let start = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            if rip < start || rip >= end {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
+            // Leaf routine (no stack frame, no non-volatile registers touched):
+            // redirecting Rip to `larp_read_in_place_fault` cleanly returns 1.
             context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
             EXCEPTION_CONTINUE_EXECUTION
         }
@@ -155,14 +267,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -181,6 +296,7 @@ impl Step {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Step {
     fn drop(&mut self) {
         STEP.with(|s| s.set(NOT_STEP));
@@ -190,17 +306,21 @@ impl Drop for Step {
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
@@ -364,5 +484,38 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+
+    #[test]
+    fn sse2_copy_all_sizes_and_alignments() {
+        let src: Vec<u8> = (0..512u32).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        let mut dst = vec![0xa5u8; 600];
+        for &len in &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 92, 127, 128, 129, 144, 191, 192, 255, 256, 300, 480] {
+            for align in 0..16usize {
+                dst.fill(0xa5);
+                let rc = unsafe { larp_read_in_place(dst.as_mut_ptr().add(align + 1), src.as_ptr().add(align), len) };
+                assert_eq!(rc, 0, "len={len} align={align}");
+                assert_eq!(dst[align], 0xa5, "underflow len={len} align={align}");
+                assert_eq!(&dst[align + 1..align + 1 + len], &src[align..align + len], "mismatch len={len} align={align}");
+                assert_eq!(dst[align + 1 + len], 0xa5, "overflow len={len} align={align}");
+            }
+        }
+    }
+
+    #[test]
+    fn veh_recovers_from_noaccess_fault_across_tiers() {
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
+        assert!(!p.is_null());
+        let mut dst = vec![0u8; 256];
+        for &len in &[1usize, 4, 12, 24, 48, 96, 200] {
+            assert!(!copy_known(p.cast(), dst.as_mut_ptr(), len), "expected fault for len={len}");
+        }
+        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
     }
 }

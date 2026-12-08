@@ -874,22 +874,30 @@ struct Setters {
 
 static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+/// Fast-path state of [`SETTERS`], isolated on its own cache line:
+/// `0` when no setter is in flight, the sole material pointer when one is
+/// (and `> SETTING_MANY`), or [`SETTING_MANY`] when two or more are.
+/// Binds check this without locking and only enter [`setters_done`] when a
+/// setter of the bound material may be in flight.
+#[repr(align(64))]
+struct SettingState(AtomicUsize);
+
+const SETTING_MANY: usize = 1;
+static SETTING: SettingState = SettingState(AtomicUsize::new(0));
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
 
 impl Setting {
-    /// Entered before the title's function: the count's increment is a
-    /// locked instruction, so it is visible before any store or load of
-    /// the function (the handle's store, the stamp's test).
+    /// Entered before the title's function: the state swap is a locked
+    /// instruction, so it is visible before any store or load of the
+    /// function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
         let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        let state = if materials.len() == 1 && material > SETTING_MANY { material } else { SETTING_MANY };
+        SETTING.0.swap(state, Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -901,7 +909,12 @@ impl Drop for Setting {
         if let Some(i) = materials.iter().position(|&m| m == self.0) {
             materials.swap_remove(i);
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
+        let state = match materials.as_slice() {
+            [] => 0,
+            [only] if *only > SETTING_MANY => *only,
+            _ => SETTING_MANY,
+        };
+        SETTING.0.swap(state, Ordering::SeqCst);
         drop(materials);
         SETTERS.done.notify_all();
     }
@@ -1076,29 +1089,42 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
-    if let Some((t, _)) = TABLE.get() {
+    if material != 0
+        && let Some((t, _)) = TABLE.get()
+    {
         let m = &t.materials;
         // SAFETY: the material and the descriptor the title passed, alive
         // for this call: the descriptor's bytes as the table lays them out,
         // the handles it names (which the function stamps).
         unsafe {
-            if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
+            let handles: usize = load(material + m.handles_at);
+            let p: usize = load(material);
+            if handles != 0 && p != 0 {
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
-                if (root != m.no_root_constant || view != 0) && of.slots != 0 {
-                    #[cfg(feature = "diagnostics")]
-                    table_looked(larp_hle::tableslots::BIND, material, &of);
-                    if stamp(t, &of, of.blocks) == 0 {
-                        table_written(t, &of);
-                    }
-                }
+                let want_table = root != m.no_root_constant || view != 0;
                 let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
-                for j in 0..named {
-                    let k = usize::from(load::<u8>(blocks_at + 1 + j));
-                    if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                if want_table || named != 0 {
+                    let shader: usize = load(p);
+                    if shader != 0 {
+                        let blocks = usize::from(load::<u8>(shader + m.block_count_at));
+                        let slots = if want_table { usize::from(load::<u8>(p + m.table_slots_at)) } else { 0 };
+                        let of = Instances { shader, handles, blocks, slots };
+                        if want_table && slots != 0 {
+                            #[cfg(feature = "diagnostics")]
+                            table_looked(larp_hle::tableslots::BIND, material, &of);
+                            if stamp(t, &of, blocks) == 0 {
+                                table_written(t, &of);
+                            }
+                        }
+                        for j in 0..named {
+                            let k = usize::from(load::<u8>(blocks_at + 1 + j));
+                            if k < blocks && stamp(t, &of, k) == 0 {
+                                block_written(t, &of, k);
+                            }
+                        }
                     }
                 }
             }
@@ -1106,7 +1132,8 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     let result = original(material, ctx, descriptor);
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
+    let setting = SETTING.0.load(Ordering::Relaxed);
+    if setting != 0 && (setting == material || setting == SETTING_MANY) {
         setters_done(material);
     }
     result

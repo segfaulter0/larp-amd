@@ -1,0 +1,110 @@
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 2c6e9c7e..3bc7ed6c 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -2477,8 +2477,8 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
+ 
+     if (blit_command)
+     {
+-        image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+-        image_barrier[0].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++        image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        image_barrier[0].dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+         image_barrier[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+         image_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+ 
+@@ -2527,20 +2527,72 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
+ 
+     if (blit_command)
+     {
++        static int aspect_fit_env = -1;
++        uint64_t src_w = chain->desc.Width;
++        uint64_t src_h = chain->desc.Height;
++        uint64_t dst_w = chain->present.backbuffer_width;
++        uint64_t dst_h = chain->present.backbuffer_height;
+         VkImageBlit blit;
++
++        if (aspect_fit_env < 0)
++        {
++            char env[16];
++            aspect_fit_env = (vkd3d_get_env_var("VKD3D_ASPECT_FIT", env, sizeof(env)) && strcmp(env, "1") == 0) ? 1 : 0;
++        }
++
+         memset(&blit, 0, sizeof(blit));
+         blit.dstSubresource.layerCount = 1;
+         blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         blit.srcSubresource = blit.dstSubresource;
+ 
+-        blit.srcOffsets[1].x = (int)chain->desc.Width;
+-        blit.srcOffsets[1].y = (int)chain->desc.Height;
++        blit.srcOffsets[1].x = (int)src_w;
++        blit.srcOffsets[1].y = (int)src_h;
+         blit.srcOffsets[1].z = 1;
+ 
+-        blit.dstOffsets[1].x = (int)chain->present.backbuffer_width;
+-        blit.dstOffsets[1].y = (int)chain->present.backbuffer_height;
++        blit.dstOffsets[1].x = (int)dst_w;
++        blit.dstOffsets[1].y = (int)dst_h;
+         blit.dstOffsets[1].z = 1;
+ 
++        if (aspect_fit_env == 1 && src_w > 0 && src_h > 0 && dst_w * src_h != dst_h * src_w)
++        {
++            VkClearColorValue black = {{ 0.0f, 0.0f, 0.0f, 1.0f }};
++            VkImageMemoryBarrier2 clear_to_blit = image_barrier[0];
++            VkDependencyInfo clear_dep;
++
++            VK_CALL(vkCmdClearColorImage(vk_cmd,
++                    chain->present.vk_backbuffer_images[swapchain_index],
++                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                    &black, 1, &image_barrier[0].subresourceRange));
++
++            clear_to_blit.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
++            clear_to_blit.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            clear_to_blit.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++            clear_to_blit.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            clear_to_blit.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++            clear_to_blit.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++
++            memset(&clear_dep, 0, sizeof(clear_dep));
++            clear_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++            clear_dep.imageMemoryBarrierCount = 1;
++            clear_dep.pImageMemoryBarriers = &clear_to_blit;
++            VK_CALL(vkCmdPipelineBarrier2(vk_cmd, &clear_dep));
++
++            if (dst_w * src_h > dst_h * src_w)
++            {
++                int fit_w = (int)((dst_h * src_w) / src_h);
++                int pad_x = ((int)dst_w - fit_w) / 2;
++                blit.dstOffsets[0].x = pad_x;
++                blit.dstOffsets[1].x = pad_x + fit_w;
++            }
++            else
++            {
++                int fit_h = (int)((dst_w * src_h) / src_w);
++                int pad_y = ((int)dst_h - fit_h) / 2;
++                blit.dstOffsets[0].y = pad_y;
++                blit.dstOffsets[1].y = pad_y + fit_h;
++            }
++        }
++
+         VK_CALL(vkCmdBlitImage(vk_cmd, user_backbuffer->res.vk_image,
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 chain->present.vk_backbuffer_images[swapchain_index],
+@@ -2586,7 +2638,7 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
+ 
+     if (blit_command)
+     {
+-		image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++        image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+         image_barrier[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+ 
+         image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+@@ -2681,7 +2733,7 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
+     memset(&wait_semaphore_info, 0, sizeof(wait_semaphore_info));
+     wait_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+     wait_semaphore_info.semaphore = chain->present.vk_acquire_semaphore[chain->present.acquire_semaphore_index];
+-    wait_semaphore_info.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
++    wait_semaphore_info.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+ 
+     memset(&signal_semaphore_info, 0, sizeof(signal_semaphore_info));
+     signal_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;

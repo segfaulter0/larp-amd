@@ -556,6 +556,10 @@ mod copy {
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
+        /// Reusable mapped upload buffers: `(retired_at_submission, resource, ptr_addr, capacity)`.
+        pool: Vec<(u64, ID3D12Resource, usize, u64)>,
+        /// Mapping of the active `buffer` so it can return to `pool` on the next redraw.
+        active_map: Option<(usize, u64)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -625,7 +629,14 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            number: 0,
+            inset: 0,
+            pool: Vec::new(),
+            active_map: None,
+        });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -638,9 +649,25 @@ mod copy {
             }
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+            if let Some((prev, _)) = d.buffer.take()
+                && let Some((ptr, cap)) = d.active_map.take()
+                && d.pool.len() < 4
+            {
+                d.pool.push((crate::host::submissions().0, prev, ptr, cap));
+            }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let bytes = pitch * u64::from(picture.height);
+            let finished = crate::host::finished();
+            let (resource, data, cap) =
+                if let Some(i) = d.pool.iter().position(|(n, _, _, cap)| *n <= finished && *cap >= bytes) {
+                    let (_, res, addr, cap) = d.pool.swap_remove(i);
+                    (res, addr as *mut u8, cap)
+                } else {
+                    let cap = bytes.next_multiple_of(64 << 10);
+                    let (res, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, cap)?;
+                    (res, ptr, cap)
+                };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -651,10 +678,11 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+            // SAFETY: the buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
+            d.active_map = Some((data as usize, cap));
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
         }
