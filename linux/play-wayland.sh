@@ -49,6 +49,9 @@ Key environment variables (also configurable in ~/.config/larp/linux.env):
   LARP_MEMORY_ORPHANS      Optional (1) release idle freed host buffer copies after 8 frames
   LARP_PIPELINE_HOLD       Optional (all | drawn) hold menu startup only for drawn pipelines
   LARP_FSR_FG_PROXY        Optional (1) wrap the swap chain with AMD's FSR Frame Generation proxy
+  LARP_XESS_FG             Optional (2) Intel XeSS 2x Frame Generation (auto-caps base to 30 for 60 presented)
+  LARP_FRAME_RATE          Base frame-rate cap (defaults to 30 when LARP_XESS_FG>=2, else 60)
+  LARP_EVEN_PACING         Even base frame pacing (defaults to 1)
   LARP_STATS=1             Log 2 s VRAM / GTT / GPU busy / RSS / CPU telemetry alongside play.log
 EOF
 }
@@ -181,7 +184,17 @@ export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(winpath "$CACHE_DIR")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(winpath "$DATA_DIR")}"
 export LARP_AGILITY=0
 export LARP_TITLE_WATCHDOG="${LARP_TITLE_WATCHDOG:-0}"
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+if [[ -z "${LARP_FRAME_RATE:-}" ]]; then
+  if [[ "${LARP_XESS_FG:-0}" =~ ^[0-9]+$ ]] && (( LARP_XESS_FG >= 2 )); then
+    LARP_FRAME_RATE=30
+  else
+    LARP_FRAME_RATE=60
+  fi
+fi
+export LARP_FRAME_RATE
+export LARP_EVEN_PACING="${LARP_EVEN_PACING:-1}"
+export LARP_LOOP_EXIT="${LARP_LOOP_EXIT:-1}"
+export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
 export LARP_PIPELINE_WAIT_MS="${LARP_PIPELINE_WAIT_MS:-8}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-16}"
@@ -232,6 +245,11 @@ LARP_KEPT_MIPS_MB:   ${LARP_KEPT_MIPS_MB:-default}
 LARP_MEMORY_ORPHANS: ${LARP_MEMORY_ORPHANS:-0}
 LARP_PIPELINE_HOLD:  ${LARP_PIPELINE_HOLD:-all}
 LARP_FSR_FG_PROXY:   ${LARP_FSR_FG_PROXY:-0}
+LARP_XESS_FG:        ${LARP_XESS_FG:-0}
+LARP_FRAME_RATE:     $LARP_FRAME_RATE
+LARP_EVEN_PACING:    $LARP_EVEN_PACING
+LARP_LOOP_EXIT:      $LARP_LOOP_EXIT
+LARP_JOIN_EDGES:     $LARP_JOIN_EDGES
 RUN_ARGS:            ${RUN_ARGS[*]}
 EOF
   exit 0
