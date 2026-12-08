@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -401,8 +401,11 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold 262,140 groups — enough for
+/// FinalGather (8 groups per 16x16 tile) at 3440x1440 native (154,800) and
+/// 3840x2160 native (259,200); with SPLIT=2 (131,070), >1440p fell back to
+/// 65,535 groups and left the lower half of the screen with stale GI/bloom.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -737,6 +740,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn split_covers_native_final_gather_and_matches_hlsl() {
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        for (w, h) in [(2560, 1440), (3440, 1440), (3840, 2160), (5120, 1440)] {
+            let groups = (w / 16) * (h / 16) * 8;
+            assert!(groups <= SPLIT * PART, "{w}x{h}: {groups} > {}", SPLIT * PART);
         }
     }
 }
