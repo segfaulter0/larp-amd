@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+mod taps;
 mod playstation;
 mod script;
 mod sdl;
@@ -34,6 +35,22 @@ mod stats;
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Whether an XInput pad is in any of the four slots right now.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
 }
 
 /// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
@@ -126,6 +143,34 @@ impl PadState {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PadActivity([AtomicU64; PADS]);
+
+impl PadActivity {
+    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
+
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if pad.pressed() {
+            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+
+    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+        match mode {
+            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Pad => !ever_used,
+        }
+    }
+}
+
+static ACTIVITY: PadActivity = PadActivity::new();
+
+fn maps_keys() -> bool {
+    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -171,15 +216,18 @@ impl Packets {
             );
             self.down[slot] = down;
         }
+        ACTIVITY.observe(slot, pad, now());
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            tracing::debug!(slot, "input: first activity on a host pad");
         }
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
-        self.packet[slot] = None;
+        if self.packet[slot].take().is_some() {
+            ACTIVITY.gone(slot);
+        }
     }
 }
 
@@ -291,7 +339,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -340,23 +388,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        (pads, keys)
-    }
-}
-
-/// While the layer makes the title's pipelines the title gets pads at
-/// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
-/// its menu, and its world starts with a press made after the last
-/// pipeline. The layer's own menu and keys are served before this.
-fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
-    if larp_gpu::pipeline::holding_input() {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
-    } else {
-        (pads, keys)
-    }
+    menu::input(held, anything)
 }
 
 #[repr(C)]
@@ -545,11 +577,11 @@ struct Slot {
 }
 
 struct State {
+    mapped: bool,
+    taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
-    /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
-    /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
 }
 
@@ -599,6 +631,8 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                mapped: true,
+                taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -678,8 +712,9 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let keys = perf_key(keys);
+        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -723,34 +758,37 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        mut pads: [Option<PadState>; PADS],
+        mut keys: Vec<KeyState>,
+        blocked: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        if blocked {
+            pads = pads.map(|p| p.map(|_| PadState::default()));
+            keys.clear();
+        }
         let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        // With mouse and keyboard on (`mnk`) the keys and the mouse always
-        // press the pad, a host pad or not.
-        let typed = if mnk::enabled() {
-            mnk::pad(&keys)
-        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+        let mapped = !blocked && maps_keys();
+        if std::mem::replace(&mut self.mapped, mapped) != mapped {
+            mouse::discard_motion();
+        }
+        let typed = if blocked {
             PadState::default()
-        } else {
+        } else if mnk::enabled() {
+            mnk::pad(&keys)
+        } else if mapped {
             fallback(&keys)
+        } else {
+            PadState::default()
         };
-        for (slot, pad) in pads.into_iter().enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
+        let capture = mapped && !mnk::enabled() && mouse::mouse_captured();
+        let fallback = (!any_pad).then(PadState::default);
+        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -881,7 +919,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -907,7 +945,15 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

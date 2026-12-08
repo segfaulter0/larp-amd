@@ -165,6 +165,7 @@ if [[ "$GPU_VENDOR" == "amd" ]]; then
   export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
   export LARP_LOOP_EXIT="${LARP_LOOP_EXIT:-1}"
   export LARP_JOIN_EDGES="${LARP_JOIN_EDGES:-1}"
+  export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$(nproc 2>/dev/null || echo 16)}"
 fi
 
 export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
@@ -189,6 +190,11 @@ export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-windowed}"
 [[ -n "${LARP_MEMORY_ORPHANS:-}" ]] && export LARP_MEMORY_ORPHANS
 [[ -n "${LARP_PIPELINE_HOLD:-}" ]] && export LARP_PIPELINE_HOLD
 [[ -n "${LARP_FSR_FG_PROXY:-}" ]] && export LARP_FSR_FG_PROXY
+export LARP_DUALSENSE="${LARP_DUALSENSE:-1}"
+export PROTON_NO_STEAMINPUT="${PROTON_NO_STEAMINPUT:-1}"
+export PROTON_SONY_HIDRAW_XINPUT="${PROTON_SONY_HIDRAW_XINPUT:-0}"
+[[ -n "${LARP_XESS_PATH:-}" ]] && export LARP_XESS_PATH
+[[ -n "${LARP_XESS_FG:-}" ]] && export LARP_XESS_FG
 
 RUN_ARGS=(run "$(winpath "$GAME_EXE")" --console "$CONSOLE")
 if [[ -n "${LARP_CARD_BUDGET:-}" && "$LARP_CARD_BUDGET" != "default" && "$LARP_CARD_BUDGET" != "0" ]]; then
