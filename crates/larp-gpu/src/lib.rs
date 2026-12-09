@@ -59,6 +59,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod mvfg;
+mod xefg;
 pub mod capture;
 pub mod console;
 pub mod antilag;
