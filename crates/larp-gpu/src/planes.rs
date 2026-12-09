@@ -393,16 +393,20 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        let mut pillarboxed = false;
+        if (!blend || !crate::hud_layout::active())
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && u64::from(size[0]) * 9 > u64::from(size[1]) * 16
+        {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
+                pillarboxed = true;
             }
         }
-        if !blend && window_viewport.is_some() {
+        if !blend && (window_viewport.is_some() || pillarboxed) {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
