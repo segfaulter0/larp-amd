@@ -743,6 +743,11 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if h == WATER_RESOLVE {
+        push_tag!(18);
+        f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -795,6 +800,35 @@ impl Feed {
     pub(super) fn bytes(&mut self, v: &[u8]) {
         self.usize(v.len());
         self.0.update(v);
+    }
+}
+
+/// `CS_TemporalResolve2_Water`: the shader whose ten fallback neighbor
+/// radiance loads sample without checking whether a ray wrote that texel
+/// (`iceboerg00/larp-amd#720`).
+pub(super) const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+
+/// Instruction offsets of the ten fallback `image_load` radiance taps in
+/// `CS_TemporalResolve2_Water`.
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x1d40, 0x1ee4, 0x2088, 0x222c, 0x23d0,
+    0x27bc, 0x2950, 0x2ae8, 0x2c80, 0x2e1c,
+];
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn only_guard_the_fallback_taps() {
+        assert!(water_fallback_load(WATER_RESOLVE, 0x1d40));
+        assert!(water_fallback_load(WATER_RESOLVE, 0x2e1c));
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x0528));
+        assert!(!water_fallback_load(WATER_RESOLVE ^ 1, 0x1d40));
     }
 }
 

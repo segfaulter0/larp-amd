@@ -16366,6 +16366,7 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        let mut water_valid = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -16875,6 +16876,12 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if super::by_hash::water_fallback_load(
+                    super::by_hash::current_hash(),
+                    inst.machine.offset,
+                ) {
+                    water_valid = Some(self.water_ray_valid(src, &args)?);
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -16909,6 +16916,10 @@ impl<'a> Lower<'a> {
                             x = self.s.m.select(c, is, y, x);
                         }
                     }
+                    if let Some(valid) = water_valid {
+                        let zero = self.s.m.f32(0);
+                        x = self.s.m.select(c, valid, x, zero);
+                    }
                     x
                 }
             };
@@ -16940,6 +16951,34 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// The water pass writes radiance at table 1, entry 13 only for a valid
+    /// ray. An all-ones ray ID at entry 6 leaves that texel unwritten. Its
+    /// aliased storage can still hold bits from an earlier pass
+    /// (`iceboerg00/larp-amd#720`).
+    fn water_ray_valid(&mut self, radiance: &Source, args: &[V]) -> Result<V, Why> {
+        let Source::Loaded { load, .. } = radiance else {
+            return Err("water radiance descriptor");
+        };
+        if self.table_place(radiance) != Some((1, 13 * 8)) {
+            return Err("water radiance table entry");
+        }
+        let param = self.scalar[load].param;
+        let Val::I32(base) = self.user(param, 0) else {
+            return Err("water reflection table");
+        };
+        let offset = self.s.m.i32(6 * 32);
+        let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        let handle = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let mut ray_args = args.to_vec();
+        ray_args[0] = handle;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &ray_args);
+        let id = self.s.m.extract(self.cur, result, 0);
+        let no_ray = self.s.m.i32(u32::MAX);
+        Ok(self.s.m.cmp(self.cur, pred::NE, id, no_ray))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
