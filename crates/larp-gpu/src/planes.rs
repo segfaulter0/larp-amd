@@ -430,7 +430,7 @@ pub(crate) fn record(
             0
         };
         let window_viewport = aspect_viewport(size);
-        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -438,6 +438,16 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let mut pillared_non_blend = false;
+        if !blend && window_viewport.is_none() && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 && u64::from(size[0]) * 9 > u64::from(size[1]) * 16 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+                pillared_non_blend = true;
+            }
+        }
         let mut bar_u_scale = 0.0f32;
         if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
             let source = plane.GetDesc();
@@ -445,7 +455,7 @@ pub(crate) fn record(
         }
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        if !blend && window_viewport.is_some() {
+        if !blend && (window_viewport.is_some() || pillared_non_blend) {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
