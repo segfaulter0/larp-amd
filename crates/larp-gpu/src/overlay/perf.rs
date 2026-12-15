@@ -137,6 +137,9 @@ fn session(t: u32) -> u32 {
 /// Frame generation now: frames shown for each of the title's (0: off), its name, and whether it
 /// is AMD's (one added to each).
 pub(super) fn generation() -> (u32, &'static str, bool) {
+    if let Some((_, shown)) = crate::xefg::status() {
+        return (shown, "XeSS", false);
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false) } else { (0, "", false) };
