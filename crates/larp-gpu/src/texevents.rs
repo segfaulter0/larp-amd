@@ -437,8 +437,9 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once settled; `None` inside:
     /// the host had no memory after the allocator was ready. An unset cell retries.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
-    /// A nonblocking per-object make reservation; never held across host calls.
-    making: Mutex<bool>,
+    /// Serializes first-time creation of `made` so concurrent callers wait for
+    /// an in-flight make instead of seeing a spurious `None` and dropping uploads.
+    making: Mutex<()>,
     /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
     /// which [`Hosted::texture`] takes from here; `None` inside: the host
     /// had no memory for it then, the allocator was unavailable, or the
@@ -559,29 +560,36 @@ fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Op
     }
 }
 
-/// Releases a hosted texture's making reservation even if creation unwinds.
-struct HostedMakingGuard<'a>(&'a Mutex<bool>);
-
-impl Drop for HostedMakingGuard<'_> {
-    fn drop(&mut self) {
-        let mut making = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        *making = false;
+/// Returns the settled value in `made`, or serializes under `making` so
+/// concurrent callers wait for an in-flight `make` instead of observing a
+/// spurious `None` and dropping texture uploads (`#6883`). When `make` returns
+/// `(None, false)` (transient allocator unavailability), `made` stays unset so
+/// a later caller retries; `(None, true)` settles `made` as `None`.
+fn get_or_make_hosted<'a, T>(
+    made: &'a OnceLock<Option<T>>,
+    making: &Mutex<()>,
+    make: impl FnOnce() -> (Option<T>, bool),
+    on_permanent_none: impl FnOnce(),
+) -> Option<&'a T> {
+    if let Some(settled) = made.get() {
+        return settled.as_ref();
     }
-}
-
-/// Reserves one hosted-texture make without holding the mutex across host calls.
-fn reserve_hosted_make(reservation: &Mutex<bool>) -> Option<HostedMakingGuard<'_>> {
-    let mut state = match reservation.try_lock() {
-        Ok(state) => state,
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-    };
-    if *state {
-        return None;
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(settled) = made.get() {
+        return settled.as_ref();
     }
-    *state = true;
-    drop(state);
-    Some(HostedMakingGuard(reservation))
+    match make() {
+        (Some(value), _) => {
+            let _ = made.set(Some(value));
+            made.get().and_then(Option::as_ref)
+        }
+        (None, true) => {
+            on_permanent_none();
+            let _ = made.set(None);
+            None
+        }
+        (None, false) => None,
+    }
 }
 
 /// Whether a failed make can be settled as a permanent per-texture failure.
@@ -599,7 +607,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
-            making: Mutex::new(false),
+            making: Mutex::new(()),
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -658,9 +666,9 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks). A
-    /// concurrent need returns without waiting; a make-ahead already in the air
-    /// is waited for. A miss while the allocator is unavailable leaves this
+    /// The texture, made now if none needed it before (`by`: who asks; one
+    /// that asks while another makes it waits for that one's, a make ahead in
+    /// the air too). A miss while the allocator is unavailable leaves this
     /// Hosted unsettled for a later retry; `unmade()` means the host had no
     /// memory after the allocator was ready.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
@@ -673,53 +681,49 @@ impl Hosted {
     }
 
     fn texture_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> Option<&ID3D12Resource> {
-        if let Some(made) = self.made.get() {
-            return made.as_ref().map(|(texture, _)| texture);
-        }
-        let _making = reserve_hosted_make(&self.making)?;
-        if let Some(made) = self.made.get() {
-            return made.as_ref().map(|(texture, _)| texture);
-        }
-        // Check on both sides: another worker may publish the allocator while
-        // this make is in flight, and that miss must not be cached as permanent.
-        let allocator_was_ready = crate::texheap::allocator_ready();
-        let (made, ahead) = ahead_or_now(&self.ahead, || {
-            let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-            self.make_texture(crate::host::host()?)
-        });
-        let Some((texture, bytes)) = made else {
-            if allocator_failure_is_permanent(
-                allocator_was_ready,
-                crate::texheap::allocator_ready(),
-            ) {
-                NOT_MADE.fetch_add(1, Relaxed);
-                let _ = self.made.set(None);
-            }
-            return None;
-        };
-        // Counted before the cell has it, so a reader that finds it finds it counted.
-        let maker = if COUNT_MAKER {
-            if ahead {
-                #[cfg(feature = "diagnostics")]
-                {
-                    Some(Maker::Ahead)
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                {
+        get_or_make_hosted(
+            &self.made,
+            &self.making,
+            || {
+                // Check on both sides: another worker may publish the allocator while
+                // this make is in flight, and that miss must not be cached as permanent.
+                let allocator_was_ready = crate::texheap::allocator_ready();
+                let (made, ahead) = ahead_or_now(&self.ahead, || {
+                    let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                    self.make_texture(crate::host::host()?)
+                });
+                let Some((texture, bytes)) = made else {
+                    let permanent = allocator_failure_is_permanent(
+                        allocator_was_ready,
+                        crate::texheap::allocator_ready(),
+                    );
+                    return (None, permanent);
+                };
+                // Counted before the cell has it, so a reader that finds it finds it counted.
+                let maker = if COUNT_MAKER {
+                    if ahead {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            Some(Maker::Ahead)
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        {
+                            None
+                        }
+                    } else {
+                        Some(by)
+                    }
+                } else {
                     None
-                }
-            } else {
-                Some(by)
-            }
-        } else {
-            None
-        };
-        self.count_made(bytes, maker);
-        let _ = self.made.set(Some((texture, bytes)));
-        self.made
-            .get()
-            .and_then(|made| made.as_ref())
-            .map(|(texture, _)| texture)
+                };
+                self.count_made(bytes, maker);
+                (Some((texture, bytes)), true)
+            },
+            || {
+                NOT_MADE.fetch_add(1, Relaxed);
+            },
+        )
+        .map(|(texture, _)| texture)
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
@@ -5908,7 +5912,7 @@ mod make_ahead_tests {
     use std::time::Duration;
 
     use super::{
-        ahead_or_now, allocator_failure_is_permanent, reserve_hosted_make, try_ahead,
+        ahead_or_now, allocator_failure_is_permanent, get_or_make_hosted, try_ahead,
     };
 
     /// How long a test waits for another thread before it fails: far past
@@ -5977,22 +5981,95 @@ mod make_ahead_tests {
     }
 
     #[test]
-    fn hosted_make_reservation_is_nonblocking_and_reusable() {
-        let making = Mutex::new(false);
-        let reservation = reserve_hosted_make(&making).expect("first maker reserves");
-        assert!(reserve_hosted_make(&making).is_none());
-        drop(reservation);
-        assert!(reserve_hosted_make(&making).is_some());
+    fn concurrent_need_waits_for_inflight_hosted_make_and_receives_it() {
+        let made = OnceLock::<Option<u32>>::new();
+        let making = Mutex::new(());
+        let (started_tx, started) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (waiting_tx, waiting) = mpsc::channel();
+        let (made, making) = (&made, &making);
+        std::thread::scope(|s| {
+            let first = s.spawn(move || {
+                get_or_make_hosted(
+                    made,
+                    making,
+                    || {
+                        started_tx.send(()).expect("test listens");
+                        release.recv_timeout(BOUND).expect("test releases");
+                        (Some(42), true)
+                    },
+                    || panic!("unexpected permanent none"),
+                )
+                .copied()
+            });
+            started.recv_timeout(BOUND).expect("first maker entered");
+            let second = s.spawn(move || {
+                waiting_tx.send(()).expect("test listens");
+                get_or_make_hosted(
+                    made,
+                    making,
+                    || panic!("second caller must wait for first make, not run a second"),
+                    || panic!("unexpected permanent none"),
+                )
+                .copied()
+            });
+            waiting.recv_timeout(BOUND).expect("second caller spawned");
+            release_tx.send(()).expect("first maker waiting");
+            assert_eq!(first.join().expect("first finishes"), Some(42));
+            assert_eq!(second.join().expect("second waits and gets texture"), Some(42));
+        });
     }
 
     #[test]
-    fn hosted_make_reservation_releases_after_unwind() {
-        let making = Mutex::new(false);
+    fn transient_hosted_miss_retries_while_permanent_miss_settles() {
+        let transient = OnceLock::<Option<u32>>::new();
+        let making = Mutex::new(());
+        let mut permanent_count = 0u32;
+        assert_eq!(
+            get_or_make_hosted(&transient, &making, || (None, false), || permanent_count += 1),
+            None
+        );
+        assert_eq!(permanent_count, 0);
+        assert_eq!(
+            get_or_make_hosted(&transient, &making, || (Some(7), true), || permanent_count += 1),
+            Some(&7)
+        );
+
+        let permanent = OnceLock::<Option<u32>>::new();
+        let making = Mutex::new(());
+        assert_eq!(
+            get_or_make_hosted(&permanent, &making, || (None, true), || permanent_count += 1),
+            None
+        );
+        assert_eq!(permanent_count, 1);
+        assert_eq!(
+            get_or_make_hosted(
+                &permanent,
+                &making,
+                || panic!("settled permanent miss must not retry"),
+                || permanent_count += 1,
+            ),
+            None
+        );
+        assert_eq!(permanent_count, 1);
+    }
+
+    #[test]
+    fn hosted_make_recovers_after_unwind() {
+        let made = OnceLock::<Option<u32>>::new();
+        let making = Mutex::new(());
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _reservation = reserve_hosted_make(&making).expect("maker reserves");
-            panic!("injected hosted texture make panic");
+            let _ = get_or_make_hosted(
+                &made,
+                &making,
+                || -> (Option<u32>, bool) { panic!("injected hosted texture make panic") },
+                || {},
+            );
         }));
         assert!(panic.is_err());
-        assert!(reserve_hosted_make(&making).is_some());
+        assert_eq!(
+            get_or_make_hosted(&made, &making, || (Some(9), true), || {}),
+            Some(&9)
+        );
     }
 }
