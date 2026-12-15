@@ -39,6 +39,7 @@ static const uint GroupSize = 1024;
 static const uint SharedWords = 4 * GroupSize;
 static const uint ValidWord = 1u << 16;
 groupshared uint sharedWork[SharedWords];
+groupshared uint sharedMaxOperations;
 
 uint readWork(globallycoherent RWBuffer<uint> workspace, uint base, uint index) {
     if (index < SharedWords) {
@@ -47,6 +48,12 @@ uint readWork(globallycoherent RWBuffer<uint> workspace, uint base, uint index) 
     }
     // Values outside the cache or untouched by this group keep their guest backing.
     return workspace[base + index];
+}
+
+uint4 loadInitial(uint packed, uint controls, uint2 offsets,
+                  RWBuffer<uint4> controls4, RWBuffer<uint4> constants4) {
+    if (packed < controls) return controls4[offsets.x + packed];
+    return constants4[offsets.y + packed - controls];
 }
 
 [numthreads(GroupSize, 1, 1)]
@@ -74,23 +81,29 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint controls = (header.x + 3) / 4;
     uint constants = (header.y + 3) / 4;
     uint initialGroups = controls + constants;
-    // Each group initializes its private cache from the inputs. The backing
-    // stores use the original dispatch index and packed view.
-    for (uint i = thread; i < max(SharedWords / 4, initialGroups); i += GroupSize) {
-        uint4 value = 0;
-        if (i < initialGroups) {
-            if (i < controls) value = controls4[offsets.z * 2 + i];
-            else value = constants4[offsets.w * 2 + i - controls];
-            if (i >= groupBase) packedWorkspace[entry.y * 2 + i] = value;
-            value |= ValidWord;
+    uint2 inputOffsets = offsets.zw * 2;
+
+    // Each lane seeds one packed slot of this group's private cache.
+    uint4 seed = 0;
+    uint4 cached = 0;
+    if (thread < initialGroups) {
+        seed = loadInitial(thread, controls, inputOffsets, controls4, constants4);
+        cached = seed | ValidWord;
+    }
+    uint word = thread * 4;
+    sharedWork[word + 0] = cached.x;
+    sharedWork[word + 1] = cached.y;
+    sharedWork[word + 2] = cached.z;
+    sharedWork[word + 3] = cached.w;
+
+    // Backing-buffer writes start at the original global dispatch index.
+    // The first group can reuse the same value it loaded for its cache.
+    for (uint packed = id; packed < initialGroups; packed += GroupSize) {
+        uint4 value = seed;
+        if (packed != thread) {
+            value = loadInitial(packed, controls, inputOffsets, controls4, constants4);
         }
-        if (i < SharedWords / 4) {
-            uint word = i * 4;
-            sharedWork[word + 0] = value.x;
-            sharedWork[word + 1] = value.y;
-            sharedWork[word + 2] = value.z;
-            sharedWork[word + 3] = value.w;
-        }
+        packedWorkspace[entry.y * 2 + packed] = value;
     }
 
     uint width = header.z;
@@ -103,40 +116,69 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint workBase = entry.y * 8;
     for (uint round = 0; round < header.w; ++round) {
         AllMemoryBarrierWithGroupSync();
-        if (round >= streamRounds) continue;
-        uint operations = program[table + pc++];
-        for (uint i = 0; i < operations; ++i) {
-            pc = (pc + 7) & ~7u;
-            // Each expression begins with an 8-bit opcode, a 16-bit
-            // destination and a 16-bit length, followed by operand indices.
-            uint a = program[table + pc];
-            uint b = program[table + pc + 1];
-            uint c = program[table + pc + 2];
-            uint opcode = a & 255;
-            uint dest = (a >> 8) | ((b & 255) << 8);
-            uint count = (b >> 8) | ((c & 255) << 8);
-            uint arity = (opcode >= 2 && opcode <= 6) || opcode == 9 || opcode == 10 ? 2 :
-                         opcode >= 7 && opcode <= 14 ? 1 : 0;
-            if (lane < count && arity != 0) {
-                uint cursor = table + pc + 2 + arity * lane;
-                uint low = program[cursor];
-                uint high = program[cursor + 1];
-                uint first = (low >> 8) | ((high & 255) << 8);
-                uint second = 0;
-                if (arity == 2) second = (high >> 8) | ((program[cursor + 2] & 255) << 8);
+        uint operations = 0;
+        if (round < streamRounds) operations = program[table + pc++];
+        if (thread == 0) sharedMaxOperations = 0;
+        AllMemoryBarrierWithGroupSync();
+        InterlockedMax(sharedMaxOperations, operations);
+        AllMemoryBarrierWithGroupSync();
+        for (uint i = 0; i < sharedMaxOperations; ++i) {
+            uint opcode = 0;
+            uint first = 0;
+            uint second = 0;
+            uint xWord = 0;
+            uint yWord = 0;
+            uint dest = 0;
+            uint count = 0;
+            uint arity = 0;
+            bool active = i < operations;
+            bool laneActive = false;
+            if (i < operations) {
+                pc = (pc + 7) & ~7u;
+                // Each expression begins with an 8-bit opcode, a 16-bit
+                // destination and a 16-bit length, followed by operand indices.
+                uint a = program[table + pc];
+                uint b = program[table + pc + 1];
+                uint c = program[table + pc + 2];
+                opcode = a & 255;
+                dest = (a >> 8) | ((b & 255) << 8);
+                count = (b >> 8) | ((c & 255) << 8);
+                arity = (opcode >= 2 && opcode <= 6) || opcode == 9 || opcode == 10 ? 2 :
+                        opcode >= 7 && opcode <= 14 ? 1 : 0;
+                laneActive = lane < count && arity != 0;
+                if (laneActive) {
+                    uint cursor = table + pc + 2 + arity * lane;
+                    uint low = program[cursor];
+                    uint high = program[cursor + 1];
+                    first = (low >> 8) | ((high & 255) << 8);
+                    if (arity == 2) second = (high >> 8) | ((program[cursor + 2] & 255) << 8);
+                    if (opcode == 2) {
+                        yWord = readWork(workspace, workBase, second);
+                    } else {
+                        xWord = readWork(workspace, workBase, first);
+                        if (arity == 2) yWord = readWork(workspace, workBase, second);
+                    }
+                }
+            }
+            // Complete every lane's reads before any lane publishes this slot's writes.
+            // A lane's stream can name another lane's destination in the same round.
+            AllMemoryBarrierWithGroupSync();
+            if (laneActive) {
                 if (opcode == 2) {
-                    output[offsets.x * 8 + first] = readWork(workspace, workBase, second);
+                    output[offsets.x * 8 + first] = yWord;
                 } else {
-                    float x = f16tof32(readWork(workspace, workBase, first));
-                    float y = 0;
-                    if (arity == 2) y = f16tof32(readWork(workspace, workBase, second));
+                    float x = f16tof32(xWord);
+                    float y = arity == 2 ? f16tof32(yWord) : 0;
                     uint index = dest + 4 * lane;
                     uint value = f32tof16(evaluate(opcode, x, y));
                     workspace[workBase + index] = value;
                     if (index < SharedWords) sharedWork[index] = value | ValidWord;
                 }
             }
-            pc = (pc | 3u) + arity * count;
+            if (active) pc = (pc | 3u) + arity * count;
+            // Every lane reaches this barrier, including lanes past the end of their stream.
+            // The next operation slot may read values written by another lane here.
+            AllMemoryBarrierWithGroupSync();
         }
     }
 }

@@ -758,6 +758,54 @@ fn missing_built_replacements<'a>(expected: &'a str, paths: &[PathBuf]) -> Vec<&
 
 #[cfg(test)]
 #[test]
+fn formula_operation_synchronizes_each_same_round_operation() {
+    let source =
+        include_str!("../../../shaders/replace/0aa7934094794dbf.compute.hlsl").replace("\r\n", "\n");
+    assert!(source.contains("InterlockedMax(sharedMaxOperations, operations)"));
+    let loop_body = operation_loop_body(&source).expect("uniform operation loop");
+    let loop_source = &source[loop_body.clone()];
+    let operand_read = loop_source
+        .find("xWord = readWork(workspace, workBase, first);")
+        .expect("operand read is staged");
+    let barrier = loop_source
+        .find("AllMemoryBarrierWithGroupSync();")
+        .expect("read-before-write barrier");
+    let shared_write = loop_source
+        .find("workspace[workBase + index] = value;")
+        .expect("shared write is staged after the read barrier");
+    let write_barrier = loop_source[shared_write..]
+        .find("AllMemoryBarrierWithGroupSync();")
+        .map(|offset| shared_write + offset)
+        .expect("writes are published before the next operation slot");
+    assert!(
+        operand_read < barrier && barrier < shared_write && shared_write < write_barrier,
+        "all lanes must stage reads before writes and publish writes before the next operation slot"
+    );
+}
+
+#[cfg(test)]
+fn operation_loop_body(source: &str) -> Option<std::ops::Range<usize>> {
+    let header = "for (uint i = 0; i < sharedMaxOperations; ++i)";
+    let start = source.find(header)? + header.len();
+    let open = start + source.get(start..)?.find('{')?;
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes().get(open..)?.iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + 1..open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
 fn an_older_package_reports_only_the_missing_built_shaders() {
     let first = "0000000000000001.pixel.dxil";
     let second = "1aa247ed3653b616.compute.dxil";
