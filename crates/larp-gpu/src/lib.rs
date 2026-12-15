@@ -113,6 +113,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 pub mod hdr;
 pub mod hwinfo;
